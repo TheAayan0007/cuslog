@@ -55,3 +55,8 @@ python3 MAIN/installer.py
   ```bash
   python3 MAIN/installer.py --uninstall
   ```
+
+---
+
+## About
+Made by **Aayan Singh**, a highschool student.
