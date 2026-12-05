@@ -22,7 +22,36 @@ Item {
     id: root
 
     property Item containment
-    property bool isTopPanel: false
+    readonly property bool isTopPanel: Boolean(containment?.plasmoid && (containment.plasmoid.location === PlasmaCore.Types.TopEdge || containment.plasmoid.location === 3))
+    property bool hasTopPanelSvg: false
+    property bool hasSolidTopPanelSvg: false
+
+    readonly property string activePanelBackground: (root.isTopPanel && root.hasTopPanelSvg) ? "widgets/top-panel-background" : "widgets/panel-background"
+    readonly property string activeSolidPanelBackground: (root.isTopPanel && root.hasSolidTopPanelSvg) ? "solid/widgets/top-panel-background" : "solid/widgets/panel-background"
+
+    function updateTopPanelThemeAvailability() {
+        hasTopPanelSvg = topPanelSvgProbe.hasElement("center");
+        hasSolidTopPanelSvg = solidTopPanelSvgProbe.hasElement("center");
+    }
+
+    KSvg.FrameSvgItem {
+        id: topPanelSvgProbe
+        visible: false
+        imagePath: "widgets/top-panel-background"
+        onRepaintNeeded: root.updateTopPanelThemeAvailability()
+        onStatusChanged: root.updateTopPanelThemeAvailability()
+        onFromCurrentImageSetChanged: root.updateTopPanelThemeAvailability()
+        Component.onCompleted: root.updateTopPanelThemeAvailability()
+    }
+    KSvg.FrameSvgItem {
+        id: solidTopPanelSvgProbe
+        visible: false
+        imagePath: "solid/widgets/top-panel-background"
+        onRepaintNeeded: root.updateTopPanelThemeAvailability()
+        onStatusChanged: root.updateTopPanelThemeAvailability()
+        onFromCurrentImageSetChanged: root.updateTopPanelThemeAvailability()
+        Component.onCompleted: root.updateTopPanelThemeAvailability()
+    }
 
     property bool floatingPrefix: floatingPanelSvg.usedPrefix === "floating"
     readonly property bool verticalPanel: containment?.plasmoid?.formFactor === PlasmaCore.Types.Vertical
@@ -32,13 +61,13 @@ Item {
         id: thickPanelSvg
         visible: false
         prefix: 'thick'
-        imagePath: root.isTopPanel ? "widgets/top-panel-background" : "widgets/panel-background"
+        imagePath: root.activePanelBackground
     }
     KSvg.FrameSvgItem {
         id: floatingPanelSvg
         visible: false
         prefix: ['floating', '']
-        imagePath: root.isTopPanel ? "widgets/top-panel-background" : "widgets/panel-background"
+        imagePath: root.activePanelBackground
     }
 
     readonly property bool rightEdge: containment?.plasmoid?.location === PlasmaCore.Types.RightEdge
@@ -151,7 +180,7 @@ Item {
         visible: root.floatingness === 0 && root.panelOpacity !== 1
         enabledBorders: panel.enabledBorders
         anchors.fill: floatingTranslucentItem
-        imagePath: containment?.plasmoid?.backgroundHints === PlasmaCore.Types.NoBackground ? "" : (root.isTopPanel ? "widgets/top-panel-background" : "widgets/panel-background")
+        imagePath: containment?.plasmoid?.backgroundHints === PlasmaCore.Types.NoBackground ? "" : root.activePanelBackground
     }
     KSvg.FrameSvgItem {
         id: floatingTranslucentItem
@@ -161,14 +190,14 @@ Item {
         width: root.verticalPanel ? panel.thickness : parent.width - root.leftFloatingPadding - root.rightFloatingPadding
         height: root.verticalPanel ? parent.height - root.topFloatingPadding - root.bottomFloatingPadding : panel.thickness
 
-        imagePath: containment?.plasmoid?.backgroundHints === PlasmaCore.Types.NoBackground ? "" : (root.isTopPanel ? "widgets/top-panel-background" : "widgets/panel-background")
+        imagePath: containment?.plasmoid?.backgroundHints === PlasmaCore.Types.NoBackground ? "" : root.activePanelBackground
     }
     KSvg.FrameSvgItem {
         id: floatingOpaqueItem
         visible: root.floatingness !== 0 && root.panelOpacity !== 0
         opacity: root.panelOpacity
         anchors.fill: floatingTranslucentItem
-        imagePath: containment?.plasmoid?.backgroundHints === PlasmaCore.Types.NoBackground ? "" : (root.isTopPanel ? "solid/widgets/top-panel-background" : "solid/widgets/panel-background")
+        imagePath: containment?.plasmoid?.backgroundHints === PlasmaCore.Types.NoBackground ? "" : root.activeSolidPanelBackground
     }
     KSvg.FrameSvgItem {
         id: opaqueItem
@@ -176,7 +205,7 @@ Item {
         opacity: root.panelOpacity
         enabledBorders: panel.enabledBorders
         anchors.fill: floatingTranslucentItem
-        imagePath: containment?.plasmoid?.backgroundHints === PlasmaCore.Types.NoBackground ? "" : (root.isTopPanel ? "solid/widgets/top-panel-background" : "solid/widgets/panel-background")
+        imagePath: containment?.plasmoid?.backgroundHints === PlasmaCore.Types.NoBackground ? "" : root.activeSolidPanelBackground
     }
 
     Keys.onEscapePressed: {
@@ -269,14 +298,10 @@ Item {
         if (!containment) {
             return;
         }
-        root.isTopPanel = Boolean(containment.plasmoid && (containment.plasmoid.location === PlasmaCore.Types.TopEdge || containment.plasmoid.location === 3));
         containment.parent = containmentParent;
         containment.visible = true;
         containment.anchors.fill = containmentParent;
-        containment.plasmoid.locationChanged.connect(function() {
-            root.isTopPanel = Boolean(containment.plasmoid && (containment.plasmoid.location === PlasmaCore.Types.TopEdge || containment.plasmoid.location === 3));
-            adjustPrefix();
-        });
+        containment.plasmoid.locationChanged.connect(adjustPrefix);
         adjustPrefix();
     }
 

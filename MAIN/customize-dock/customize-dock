@@ -6,6 +6,7 @@ size, padding, floating modes, and blur — with independent control of Top Bar 
 """
 
 import os
+import re
 import sys
 import json
 import argparse
@@ -13,8 +14,65 @@ import subprocess
 import shutil
 
 CONFIG_FILE = os.path.expanduser("~/.config/customize-dock.json")
-THEME_DIR = os.path.expanduser("~/.local/share/plasma/desktoptheme/kali")
 CACHE_DIR = os.path.expanduser("~/.cache")
+
+
+def get_active_theme_name():
+    """Return the active KDE Plasma desktop theme name, defaulting to 'kali'."""
+    if shutil.which("kreadconfig6"):
+        res = subprocess.run(
+            ["kreadconfig6", "--file", "plasmarc", "--group", "Theme", "--key", "name"],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        name = res.stdout.strip()
+        if name:
+            return name
+    return "kali"
+
+
+def get_theme_dir(theme_name=None):
+    """Return the user desktoptheme directory for the active (or given) theme."""
+    name = theme_name or get_active_theme_name()
+    return os.path.expanduser(f"~/.local/share/plasma/desktoptheme/{name}")
+
+
+def detect_panel_ids():
+    """Discover Plasma panel containment IDs grouped by edge ('top' and 'bottom')."""
+    appletsrc = os.path.expanduser("~/.config/plasma-org.kde.plasma.desktop-appletsrc")
+    top_ids = []
+    bottom_ids = []
+    if not os.path.isfile(appletsrc):
+        return top_ids, bottom_ids
+
+    section_re = re.compile(r"^\[Containments\]\[(\d+)\]\s*$")
+    current_id = None
+    sections = {}
+
+    with open(appletsrc, "r", encoding="utf-8", errors="replace") as f:
+        for raw_line in f:
+            line = raw_line.strip()
+            if line.startswith("["):
+                m = section_re.match(line)
+                current_id = m.group(1) if m else None
+                if current_id is not None:
+                    sections.setdefault(current_id, {})
+                continue
+            if current_id is not None and "=" in line:
+                key, val = line.split("=", 1)
+                sections[current_id][key.strip()] = val.strip()
+
+    for panel_id, props in sections.items():
+        if props.get("plugin") != "org.kde.panel":
+            continue
+        loc = props.get("location")
+        if loc == "3":
+            top_ids.append(panel_id)
+        elif loc == "4":
+            bottom_ids.append(panel_id)
+
+    return top_ids, bottom_ids
 
 DEFAULT_CONFIG = {
     "radius": 32,             # Backward compatibility alias for dock_radius
@@ -191,7 +249,7 @@ def generate_svg(radius, opacity, pad_x, pad_y, panel_height=46, show_border=Tru
 </svg>
 """
 
-def apply_dock_settings(cfg):
+def apply_dock_settings(cfg, restart_shell=True):
     dock_radius = cfg.get("dock_radius", cfg.get("radius", 32))
     top_radius = cfg.get("top_radius", 8)
     # Synchronize radius keys
@@ -234,9 +292,11 @@ def apply_dock_settings(cfg):
         show_border=not top_remove_border,
     )
 
+    theme_name = get_active_theme_name()
+    theme_dir = get_theme_dir(theme_name)
     subdirs = ["widgets", "solid/widgets", "translucent/widgets", "opaque/widgets"]
     for sub in subdirs:
-        d = os.path.join(THEME_DIR, sub)
+        d = os.path.join(theme_dir, sub)
         os.makedirs(d, exist_ok=True)
         with open(os.path.join(d, "panel-background.svg"), "w") as f:
             f.write(dock_svg)
@@ -244,62 +304,74 @@ def apply_dock_settings(cfg):
             f.write(top_svg)
 
     # Copy theme metadata & plasmarc if not present
-    if not os.path.exists(os.path.join(THEME_DIR, "metadata.json")):
-        sys_meta = "/usr/share/plasma/desktoptheme/kali/metadata.json"
-        if os.path.exists(sys_meta):
-            shutil.copy(sys_meta, THEME_DIR)
-    if not os.path.exists(os.path.join(THEME_DIR, "plasmarc")):
-        sys_plasmarc = "/usr/share/plasma/desktoptheme/kali/plasmarc"
-        if os.path.exists(sys_plasmarc):
-            shutil.copy(sys_plasmarc, THEME_DIR)
+    for fname in ("metadata.json", "plasmarc"):
+        dest_file = os.path.join(theme_dir, fname)
+        if not os.path.exists(dest_file):
+            for candidate_theme in (theme_name, "kali"):
+                sys_file = f"/usr/share/plasma/desktoptheme/{candidate_theme}/{fname}"
+                if os.path.exists(sys_file):
+                    shutil.copy(sys_file, dest_file)
+                    break
 
     plasmashellrc_path = os.path.expanduser("~/.config/plasmashellrc")
     kwinrc_path = os.path.expanduser("~/.config/kwinrc")
+    has_gui = bool(os.environ.get("DISPLAY") or os.environ.get("WAYLAND_DISPLAY"))
 
     # 1. Update KWin Blur
     blur_str = "true" if blur else "false"
-    subprocess.run(["kwriteconfig6", "--file", kwinrc_path, "--group", "Plugins", "--key", "blurEnabled", blur_str], check=False)
-    if blur:
-        subprocess.run(["kwriteconfig6", "--file", kwinrc_path, "--group", "Effect-blur", "--key", "BlurStrength", str(blur_strength)], check=False)
-        subprocess.run(["qdbus6", "org.kde.KWin", "/Effects", "org.kde.kwin.Effects.loadEffect", "blur"], check=False)
-        subprocess.run(["qdbus6", "org.kde.KWin", "/Effects", "org.kde.kwin.Effects.reconfigureEffect", "blur"], check=False)
-    else:
-        subprocess.run(["qdbus6", "org.kde.KWin", "/Effects", "org.kde.kwin.Effects.unloadEffect", "blur"], check=False)
+    if shutil.which("kwriteconfig6"):
+        subprocess.run(["kwriteconfig6", "--file", kwinrc_path, "--group", "Plugins", "--key", "blurEnabled", blur_str], check=False)
+        if blur:
+            subprocess.run(["kwriteconfig6", "--file", kwinrc_path, "--group", "Effect-blur", "--key", "BlurStrength", str(blur_strength)], check=False)
+    if has_gui and shutil.which("qdbus6"):
+        if blur:
+            subprocess.run(["qdbus6", "org.kde.KWin", "/Effects", "org.kde.kwin.Effects.loadEffect", "blur"], check=False)
+            subprocess.run(["qdbus6", "org.kde.KWin", "/Effects", "org.kde.kwin.Effects.reconfigureEffect", "blur"], check=False)
+        else:
+            subprocess.run(["qdbus6", "org.kde.KWin", "/Effects", "org.kde.kwin.Effects.unloadEffect", "blur"], check=False)
 
-    # 2. Update Bottom Dock (Panel 239)
+    # 2. Discover and update Bottom Dock and Top Bar panel configs in plasmashellrc
+    top_ids, bottom_ids = detect_panel_ids()
     dock_flt_int = "1" if dock_floating else "0"
-    subprocess.run(["kwriteconfig6", "--file", plasmashellrc_path, "--group", "PlasmaViews", "--group", "Panel 239", "--group", "Defaults", "--key", "thickness", str(dock_height)], check=False)
-    subprocess.run(["kwriteconfig6", "--file", plasmashellrc_path, "--group", "PlasmaViews", "--group", "Panel 239", "--key", "floating", dock_flt_int], check=False)
-    subprocess.run(["kwriteconfig6", "--file", plasmashellrc_path, "--group", "PlasmaViews", "--group", "Panel 239", "--key", "panelOpacity", str(dock_opacity_mode)], check=False)
-
-    # 3. Update Top Bar (Panel 217)
     top_flt_int = "1" if top_floating else "0"
-    subprocess.run(["kwriteconfig6", "--file", plasmashellrc_path, "--group", "PlasmaViews", "--group", "Panel 217", "--group", "Defaults", "--key", "thickness", str(top_height)], check=False)
-    subprocess.run(["kwriteconfig6", "--file", plasmashellrc_path, "--group", "PlasmaViews", "--group", "Panel 217", "--key", "floating", top_flt_int], check=False)
-    subprocess.run(["kwriteconfig6", "--file", plasmashellrc_path, "--group", "PlasmaViews", "--group", "Panel 217", "--key", "panelOpacity", str(top_opacity_mode)], check=False)
-    if top_length_mode == "fill":
-        subprocess.run(["kwriteconfig6", "--file", plasmashellrc_path, "--group", "PlasmaViews", "--group", "Panel 217", "--key", "panelLengthMode", "0"], check=False)
-    else:
-        subprocess.run(["kwriteconfig6", "--file", plasmashellrc_path, "--group", "PlasmaViews", "--group", "Panel 217", "--key", "panelLengthMode", "1"], check=False)
+    top_len_rc = "0" if top_length_mode == "fill" else "1"
 
+    if shutil.which("kwriteconfig6"):
+        for pid in bottom_ids:
+            group_name = f"Panel {pid}"
+            subprocess.run(["kwriteconfig6", "--file", plasmashellrc_path, "--group", "PlasmaViews", "--group", group_name, "--group", "Defaults", "--key", "thickness", str(dock_height)], check=False)
+            subprocess.run(["kwriteconfig6", "--file", plasmashellrc_path, "--group", "PlasmaViews", "--group", group_name, "--key", "floating", dock_flt_int], check=False)
+            subprocess.run(["kwriteconfig6", "--file", plasmashellrc_path, "--group", "PlasmaViews", "--group", group_name, "--key", "panelOpacity", str(dock_opacity_mode)], check=False)
+
+        for pid in top_ids:
+            group_name = f"Panel {pid}"
+            subprocess.run(["kwriteconfig6", "--file", plasmashellrc_path, "--group", "PlasmaViews", "--group", group_name, "--group", "Defaults", "--key", "thickness", str(top_height)], check=False)
+            subprocess.run(["kwriteconfig6", "--file", plasmashellrc_path, "--group", "PlasmaViews", "--group", group_name, "--key", "floating", top_flt_int], check=False)
+            subprocess.run(["kwriteconfig6", "--file", plasmashellrc_path, "--group", "PlasmaViews", "--group", group_name, "--key", "panelOpacity", str(top_opacity_mode)], check=False)
+            subprocess.run(["kwriteconfig6", "--file", plasmashellrc_path, "--group", "PlasmaViews", "--group", group_name, "--key", "panelLengthMode", top_len_rc], check=False)
+
+    opacity_js_map = {0: "adaptive", 1: "opaque", 2: "translucent"}
     dock_flt_js = "true" if dock_floating else "false"
     top_flt_js = "true" if top_floating else "false"
-    top_len_int = 0 if top_length_mode == "fill" else 1
+    dock_opacity_js = json.dumps(opacity_js_map.get(dock_opacity_mode, "translucent"))
+    top_opacity_js = json.dumps(opacity_js_map.get(top_opacity_mode, "translucent"))
+    top_len_js = json.dumps("fill" if top_length_mode == "fill" else "fit")
     js_update = f"""
-    var p239 = panelById(239);
-    if (p239) {{
-        p239.height = {dock_height};
-        p239.floating = {dock_flt_js};
-    }}
-    var p217 = panelById(217);
-    if (p217) {{
-        p217.height = {top_height};
-        p217.floating = {top_flt_js};
-        p217.lengthMode = {top_len_int};
+    for (var p of panels()) {{
+        if (p.location === 'bottom') {{
+            p.height = {dock_height};
+            p.floating = {dock_flt_js};
+            p.opacity = {dock_opacity_js};
+        }} else if (p.location === 'top') {{
+            p.height = {top_height};
+            p.floating = {top_flt_js};
+            p.lengthMode = {top_len_js};
+            p.opacity = {top_opacity_js};
+        }}
     }}
     """
 
-    # 4. Clear SVG theme cache
+    # 3. Clear SVG theme cache
     if os.path.exists(CACHE_DIR):
         for item in os.listdir(CACHE_DIR):
             if item.startswith("plasma_theme_") and item.endswith(".kcache"):
@@ -308,17 +380,23 @@ def apply_dock_settings(cfg):
                 except Exception:
                     pass
 
-    # 5. Restart plasmashell for theme changes
-    subprocess.run(["systemctl", "--user", "reset-failed", "plasma-plasmashell"], check=False)
-    subprocess.run(["systemctl", "--user", "restart", "plasma-plasmashell"], check=False)
+    # 4. Restart plasmashell for theme changes & apply panel properties
+    if restart_shell and has_gui and shutil.which("systemctl"):
+        check = subprocess.run(
+            ["systemctl", "--user", "is-active", "--quiet", "plasma-plasmashell"],
+            check=False,
+        )
+        if check.returncode == 0:
+            subprocess.run(["systemctl", "--user", "reset-failed", "plasma-plasmashell"], check=False)
+            subprocess.run(["systemctl", "--user", "restart", "plasma-plasmashell"], check=False)
 
-    # 6. Apply dimensions via JS evaluateScript once plasmashell is back up
-    import time
-    for _ in range(10):
-        time.sleep(0.4)
-        res = subprocess.run(["qdbus6", "org.kde.plasmashell", "/PlasmaShell", "org.kde.PlasmaShell.evaluateScript", js_update], capture_output=True, text=True, check=False)
-        if res.returncode == 0:
-            break
+    if has_gui and shutil.which("qdbus6"):
+        import time
+        for _ in range(15):
+            time.sleep(0.4)
+            res = subprocess.run(["qdbus6", "org.kde.plasmashell", "/PlasmaShell", "org.kde.PlasmaShell.evaluateScript", js_update], capture_output=True, text=True, check=False)
+            if res.returncode == 0:
+                break
 
     save_config(cfg)
 
@@ -983,6 +1061,8 @@ def main():
     parser.add_argument("--blur", type=str, choices=["on", "off"], default=None, help="Enable or disable blur")
     parser.add_argument("--dock-border", type=str, choices=["on", "off"], default=None, help="Show or remove border/outline on Bottom Dock")
     parser.add_argument("--top-border", type=str, choices=["on", "off"], default=None, help="Show or remove border/outline on Top Bar")
+    parser.add_argument("--apply", action="store_true", help="Apply saved or default settings to panels and theme without launching GUI")
+    parser.add_argument("--no-restart", action="store_true", help="Skip restarting plasmashell when applying via CLI")
     parser.add_argument("--reset", action="store_true", help="Reset both panels to Breeze default theme")
     args = parser.parse_args()
 
@@ -1006,7 +1086,7 @@ def main():
             args.top_border,
         ]
     )
-    if has_cli_args and not args.gui:
+    if (args.apply or has_cli_args) and not args.gui:
         cfg = load_config()
         if args.dock_radius is not None:
             cfg["dock_radius"] = args.dock_radius
@@ -1031,7 +1111,7 @@ def main():
         if args.top_border is not None:
             cfg["top_remove_border"] = (args.top_border == "off")
 
-        apply_dock_settings(cfg)
+        apply_dock_settings(cfg, restart_shell=not args.no_restart)
         print(
             f"Applied: Dock Height={cfg['dock_height']}px (Curve={cfg['dock_radius']}px), "
             f"Top Bar Height={cfg['top_height']}px (Curve={cfg['top_radius']}px), "
