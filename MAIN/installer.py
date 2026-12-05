@@ -11,12 +11,15 @@ Unified self-contained installer & auto-fixer for desktop utilities and system f
     - gestures           (InputActions/kwin touchpad 2-finger Alt+Tab, 3-finger window move,
                           mouse Left+Right window move & side-button Back+Forward Alt+Tab)
     - wired-audio-split  (HDA Dual-DAC indep_hp split for independent Speakers & Wired Headphones)
+    - fnlock-remap       (Wayland/X11 Fn-Lock F1-F3 media remapper + Left Ctrl+Left Alt bypass
+                          toggle, uinput permissions, and stuck-key / scan-lag safeguards)
 """
 
 from __future__ import annotations
 
 import argparse
 import dataclasses
+import fcntl
 import grp
 import gzip
 import json
@@ -118,7 +121,7 @@ mouse:
         - on: begin
           input:
             - keyboard: [ +leftalt, tab ]
-        - on: end
+        - on: end_cancel
           input:
             - keyboard: [ -leftalt ]
 
@@ -176,6 +179,820 @@ touchpad:
           input:
             - mouse: [ left ]
 """
+
+# ---------------------------------------------------------------------------
+# Fn-Lock Remapper & Input Safeguard constants
+# ---------------------------------------------------------------------------
+
+FNLOCK_REMAP_BIN_PATH = Path.home() / ".local" / "bin" / "fnlock-remap.py"
+FNLOCK_REMAP_SERVICE_PATH = Path.home() / ".config" / "systemd" / "user" / "fnlock-remap.service"
+FNLOCK_UINPUT_UDEV_PATH = Path("/etc/udev/rules.d/99-fnlock-uinput.rules")
+FNLOCK_UINPUT_MODULES_PATH = Path("/etc/modules-load.d/uinput.conf")
+FNLOCK_UINPUT_UDEV_RULE = (
+    'KERNEL=="uinput", SUBSYSTEM=="misc", GROUP="input", MODE="0660", '
+    'TAG+="uaccess", OPTIONS+="static_node=uinput"\n'
+)
+
+FNLOCK_REMAP_SERVICE_UNIT = """\
+[Unit]
+Description=Double-tap Right Ctrl Fn-Lock Remapper (F1-F3 Media Keys)
+After=graphical-session-pre.target
+
+[Service]
+Type=simple
+ExecStart=/usr/bin/python3 %h/.local/bin/fnlock-remap.py
+Restart=on-failure
+RestartSec=2
+
+[Install]
+WantedBy=default.target
+"""
+
+FNLOCK_REMAP_SCRIPT = r'''
+#!/usr/bin/env python3
+"""Global Wayland/X11 Fn-Lock remapper via evdev + uinput.
+
+Double-tapping Right Ctrl toggles Fn-Lock Mode:
+  - Enabled:  F1 -> Mute, F2 -> Volume Down, F3 -> Volume Up (unmodified)
+  - Disabled: F1, F2, F3, F4 pass through normally
+
+Clicking Left Ctrl + Left Alt (press both together and release without other keys)
+toggles Master Disable/Enable for both Fn-Lock remapping (ungrabs keyboards and
+removes the virtual device) and KWin InputActions gestures (`kwin_gestures`).
+"""
+
+from __future__ import annotations
+
+import errno
+import fcntl
+import os
+import re
+import select
+import signal
+import struct
+import subprocess
+import sys
+import time
+from dataclasses import dataclass, field
+from pathlib import Path
+
+# Linux input/uinput constants (x86_64)
+EV_SYN = 0x00
+EV_KEY = 0x01
+EV_REL = 0x02
+EV_ABS = 0x03
+EV_MSC = 0x04
+EV_LED = 0x11
+
+SYN_REPORT = 0
+MSC_SCAN = 4
+
+LED_NUML = 0x00
+LED_CAPSL = 0x01
+LED_SCROLLL = 0x02
+
+KEY_A = 30
+KEY_F1 = 59
+KEY_F2 = 60
+KEY_F3 = 61
+KEY_LEFTCTRL = 29
+KEY_RIGHTCTRL = 97
+KEY_LEFTALT = 56
+KEY_RIGHTALT = 100
+KEY_LEFTMETA = 125
+KEY_RIGHTMETA = 126
+KEY_MUTE = 113
+KEY_VOLUMEDOWN = 114
+KEY_VOLUMEUP = 115
+
+VIRTUAL_NAME = "fnlock-virtual-keyboard"
+REMAP_KEYS = {
+    KEY_F1: KEY_MUTE,
+    KEY_F2: KEY_VOLUMEDOWN,
+    KEY_F3: KEY_VOLUMEUP,
+}
+MODIFIER_KEYS = {
+    KEY_LEFTCTRL,
+    KEY_RIGHTCTRL,
+    KEY_LEFTALT,
+    KEY_RIGHTALT,
+    KEY_LEFTMETA,
+    KEY_RIGHTMETA,
+}
+REQUIRED_KBD_KEYS = (KEY_A, KEY_F1, KEY_F2, KEY_F3, KEY_RIGHTCTRL)
+
+MAX_TAP_DURATION = 0.35
+DOUBLE_TAP_WINDOW = 0.40
+MAX_CHORD_DURATION = 1.20
+RESCAN_INTERVAL = 2.0
+
+EVENT_STRUCT = struct.Struct("llHHi")
+UINPUT_SETUP_STRUCT = struct.Struct("HHHH80sI")
+
+
+def _ioc(direction: int, ioc_type: str, nr: int, size: int) -> int:
+    return (direction << 30) | (size << 16) | (ord(ioc_type) << 8) | nr
+
+
+def _io(ioc_type: str, nr: int) -> int:
+    return _ioc(0, ioc_type, nr, 0)
+
+
+def _iow(ioc_type: str, nr: int, size: int) -> int:
+    return _ioc(1, ioc_type, nr, size)
+
+
+def _ior(ioc_type: str, nr: int, size: int) -> int:
+    return _ioc(2, ioc_type, nr, size)
+
+
+EVIOCGNAME = lambda length: _ior("E", 0x06, length)  # noqa: E731
+EVIOCGBIT = lambda ev, length: _ior("E", 0x20 + ev, length)  # noqa: E731
+EVIOCGKEY = lambda length: _ior("E", 0x18, length)  # noqa: E731
+EVIOCGRAB = _iow("E", 0x90, 4)
+
+UI_DEV_CREATE = _io("U", 1)
+UI_DEV_DESTROY = _io("U", 2)
+UI_DEV_SETUP = _iow("U", 3, UINPUT_SETUP_STRUCT.size)
+UI_SET_EVBIT = _iow("U", 100, 4)
+UI_SET_KEYBIT = _iow("U", 101, 4)
+UI_SET_MSCBIT = _iow("U", 104, 4)
+UI_SET_LEDBIT = _iow("U", 105, 4)
+
+
+def state_file_path() -> Path:
+    """Return path to runtime state file."""
+    runtime_dir = os.environ.get("XDG_RUNTIME_DIR") or f"/run/user/{os.getuid()}"
+    return Path(runtime_dir) / "fnlock-remap.state"
+
+
+def write_state(enabled: bool, master_enabled: bool = True) -> None:
+    """Persist current lock mode or bypass state for inspection."""
+    try:
+        text = "bypass\n" if not master_enabled else ("enabled\n" if enabled else "disabled\n")
+        state_file_path().write_text(text)
+    except OSError:
+        pass
+
+
+def send_notification(summary: str, body: str, icon: str) -> None:
+    """Send a non-blocking desktop notification."""
+    try:
+        subprocess.Popen(
+            [
+                "notify-send",
+                "-a",
+                "Fn Lock",
+                "-i",
+                icon,
+                "-t",
+                "1500",
+                "-h",
+                "string:x-canonical-private-synchronous:fnlock-remap",
+                summary,
+                body,
+            ],
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+        )
+    except OSError:
+        pass
+
+
+def notify_toggle(enabled: bool) -> None:
+    """Notify user of Fn-Lock mode change."""
+    summary = "Fn Lock: ENABLED" if enabled else "Fn Lock: DISABLED"
+    body = (
+        "F1=Mute, F2=Vol-, F3=Vol+ (F4 normal)"
+        if enabled
+        else "F1-F4 normal function keys"
+    )
+    icon = "audio-volume-high" if enabled else "input-keyboard"
+    send_notification(summary, body, icon)
+
+
+def notify_master_toggle(master_enabled: bool, lock_mode: bool) -> None:
+    """Notify user when all input tweaks (fnlock-remap + kwin_gestures) toggle."""
+    if master_enabled:
+        summary = "Input Tweaks: ENABLED"
+        body = (
+            f"Fn-Lock ({'ON' if lock_mode else 'OFF'}) & InputActions gestures active"
+        )
+        icon = "input-keyboard"
+    else:
+        summary = "Input Tweaks: DISABLED"
+        body = "Fn-Lock & InputActions gestures off (raw keyboards)"
+        icon = "dialog-information"
+    send_notification(summary, body, icon)
+
+
+def set_kwin_gestures(enabled: bool) -> None:
+    """Load or unload KWin InputActions effect (`kwin_gestures`) via D-Bus."""
+    method = "loadEffect" if enabled else "unloadEffect"
+    try:
+        subprocess.Popen(
+            ["qdbus6", "org.kde.KWin", "/Effects", method, "kwin_gestures"],
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+        )
+    except OSError:
+        pass
+
+
+def create_uinput_device() -> int:
+    """Create and register the virtual uinput keyboard device."""
+    fd = os.open("/dev/uinput", os.O_RDWR | os.O_NONBLOCK)
+    try:
+        fcntl.ioctl(fd, UI_SET_EVBIT, EV_KEY)
+        fcntl.ioctl(fd, UI_SET_EVBIT, EV_MSC)
+        fcntl.ioctl(fd, UI_SET_EVBIT, EV_LED)
+
+        for keycode in range(1, 249):
+            fcntl.ioctl(fd, UI_SET_KEYBIT, keycode)
+
+        fcntl.ioctl(fd, UI_SET_MSCBIT, MSC_SCAN)
+        for led in (LED_NUML, LED_CAPSL, LED_SCROLLL):
+            fcntl.ioctl(fd, UI_SET_LEDBIT, led)
+
+        setup = UINPUT_SETUP_STRUCT.pack(
+            0x03,  # BUS_USB
+            0x1209,
+            0x0001,
+            1,
+            VIRTUAL_NAME.encode("ascii"),
+            0,
+        )
+        fcntl.ioctl(fd, UI_DEV_SETUP, setup)
+        fcntl.ioctl(fd, UI_DEV_CREATE)
+        return fd
+    except Exception:
+        os.close(fd)
+        raise
+
+
+def get_device_name(fd: int) -> str:
+    """Read evdev device name."""
+    buf = bytearray(256)
+    length = fcntl.ioctl(fd, EVIOCGNAME(len(buf)), buf)
+    return bytes(buf[:length]).split(b"\x00", 1)[0].decode("utf-8", errors="replace")
+
+
+def is_target_keyboard(fd: int) -> tuple[bool, str]:
+    """Check whether fd is a physical full keyboard (not our virtual device or mouse)."""
+    name = get_device_name(fd)
+    if name == VIRTUAL_NAME:
+        return False, name
+
+    ev_buf = bytearray(8)
+    fcntl.ioctl(fd, EVIOCGBIT(0, len(ev_buf)), ev_buf)
+    ev_mask = int.from_bytes(ev_buf, "little")
+
+    if not ((ev_mask >> EV_KEY) & 1):
+        return False, name
+    if ((ev_mask >> EV_REL) & 1) or ((ev_mask >> EV_ABS) & 1):
+        return False, name
+
+    key_buf = bytearray(96)
+    fcntl.ioctl(fd, EVIOCGBIT(EV_KEY, len(key_buf)), key_buf)
+    key_mask = int.from_bytes(key_buf, "little")
+
+    if not all((key_mask >> code) & 1 for code in REQUIRED_KBD_KEYS):
+        return False, name
+    return True, name
+
+
+@dataclass
+class GrabbedDevice:
+    fd: int
+    path: str
+    name: str
+    grabbed: bool = True
+    frame: list[tuple[int, int, int, int, int]] = field(default_factory=list)
+
+
+class MasterChordDetector:
+    """Detects a clean Left Ctrl + Left Alt click (without other keys pressed)."""
+
+    def __init__(self) -> None:
+        self.reset()
+
+    def reset(self) -> None:
+        self.left_ctrl_down = False
+        self.left_alt_down = False
+        self.both_down = False
+        self.dirty = False
+        self.start_time: float | None = None
+
+    def update(self, code: int, value: int, now: float) -> bool:
+        """Process a key event and return True when a clean Left Ctrl + Left Alt click finishes."""
+        if value == 2:
+            return False
+
+        if code in (KEY_LEFTCTRL, KEY_LEFTALT):
+            if value == 1:
+                if not self.left_ctrl_down and not self.left_alt_down:
+                    self.start_time = now
+                    self.dirty = False
+                if code == KEY_LEFTCTRL:
+                    self.left_ctrl_down = True
+                else:
+                    self.left_alt_down = True
+                if self.left_ctrl_down and self.left_alt_down:
+                    self.both_down = True
+                return False
+
+            if value == 0:
+                if code == KEY_LEFTCTRL:
+                    self.left_ctrl_down = False
+                else:
+                    self.left_alt_down = False
+
+                if not self.left_ctrl_down and not self.left_alt_down:
+                    triggered = (
+                        self.both_down
+                        and not self.dirty
+                        and self.start_time is not None
+                        and (now - self.start_time) <= MAX_CHORD_DURATION
+                    )
+                    self.reset()
+                    return triggered
+            return False
+
+        if value == 1 and (self.left_ctrl_down or self.left_alt_down or self.both_down):
+            self.dirty = True
+        return False
+
+
+class FnLockRemapper:
+    """Manages keyboards, Left Ctrl + Left Alt master toggle, double-tap Right Ctrl, and F1-F3 remapping."""
+
+    def __init__(self, uinput_fd: int | None) -> None:
+        self.uinput_fd: int | None = uinput_fd
+        self.master_enabled = uinput_fd is not None
+        self.devices: dict[int, GrabbedDevice] = {}
+        self.paths: set[str] = set()
+        self.ignored_paths: set[str] = set()
+        self.lock_mode = False
+        self.held_modifiers: set[tuple[int, int]] = set()
+        self.active_remaps: dict[tuple[int, int], int] = {}
+        self.pressed_out_keys: dict[tuple[int, int], int] = {}
+        self.rctrl_down_time: float | None = None
+        self.rctrl_dirty = False
+        self.last_tap_up_time: float | None = None
+        self.chord = MasterChordDetector()
+        write_state(self.lock_mode, self.master_enabled)
+
+    def scan_devices(self) -> None:
+        """Discover and open target keyboards (grabbed when enabled, passive when disabled)."""
+        try:
+            entries = sorted(
+                (p for p in os.listdir("/dev/input") if re.fullmatch(r"event\d+", p)),
+                key=lambda s: int(s[5:]),
+            )
+        except OSError:
+            return
+
+        current_paths = {f"/dev/input/{entry}" for entry in entries}
+        self.ignored_paths.intersection_update(current_paths)
+
+        for entry in entries:
+            path = f"/dev/input/{entry}"
+            if path in self.paths or path in self.ignored_paths:
+                continue
+            try:
+                fd = os.open(path, os.O_RDWR | os.O_NONBLOCK)
+            except OSError:
+                continue
+
+            try:
+                ok, name = is_target_keyboard(fd)
+                if not ok:
+                    self.ignored_paths.add(path)
+                    os.close(fd)
+                    continue
+                if self.master_enabled:
+                    fcntl.ioctl(fd, EVIOCGRAB, 1)
+                self.devices[fd] = GrabbedDevice(
+                    fd=fd, path=path, name=name, grabbed=self.master_enabled
+                )
+                self.paths.add(path)
+                mode_label = "Grabbed" if self.master_enabled else "Watching (passive)"
+                print(f"{mode_label} {path}: {name}", flush=True)
+            except OSError as exc:
+                print(f"Skip {path}: {exc}", file=sys.stderr, flush=True)
+                os.close(fd)
+
+    def _emit_raw(self, sec: int, usec: int, ev_type: int, code: int, value: int) -> None:
+        if self.uinput_fd is None:
+            return
+        os.write(self.uinput_fd, EVENT_STRUCT.pack(sec, usec, ev_type, code, value))
+
+    def _release_device_keys(self, dev_fd: int) -> None:
+        to_release = [k for k in self.pressed_out_keys if k[0] == dev_fd]
+        if to_release and self.uinput_fd is not None:
+            now = time.time()
+            sec = int(now)
+            usec = int((now - sec) * 1_000_000)
+            for key in to_release:
+                out_code = self.pressed_out_keys.pop(key)
+                self._emit_raw(sec, usec, EV_KEY, out_code, 0)
+            self._emit_raw(sec, usec, EV_SYN, SYN_REPORT, 0)
+        else:
+            for key in to_release:
+                self.pressed_out_keys.pop(key, None)
+
+        for key in [k for k in self.active_remaps if k[0] == dev_fd]:
+            del self.active_remaps[key]
+        for key in [k for k in self.held_modifiers if k[0] == dev_fd]:
+            self.held_modifiers.discard(key)
+
+    def _sync_device_keys(self, dev: GrabbedDevice) -> None:
+        """Resync tracked pressed keys against physical kernel state after SYN_DROPPED."""
+        try:
+            key_buf = bytearray(96)
+            fcntl.ioctl(dev.fd, EVIOCGKEY(len(key_buf)), key_buf)
+            key_mask = int.from_bytes(key_buf, "little")
+        except OSError:
+            self._release_device_keys(dev.fd)
+            return
+
+        to_release = [
+            (fd, code)
+            for (fd, code) in self.pressed_out_keys
+            if fd == dev.fd and not ((key_mask >> code) & 1)
+        ]
+        if to_release and self.uinput_fd is not None:
+            now = time.time()
+            sec = int(now)
+            usec = int((now - sec) * 1_000_000)
+            for key in to_release:
+                out_code = self.pressed_out_keys.pop(key)
+                self._emit_raw(sec, usec, EV_KEY, out_code, 0)
+                self.active_remaps.pop(key, None)
+                self.held_modifiers.discard(key)
+            self._emit_raw(sec, usec, EV_SYN, SYN_REPORT, 0)
+
+    def remove_device(self, dev_fd: int, ungrab: bool = False) -> None:
+        """Ungrab (if grabbed and requested) and close a keyboard device."""
+        dev = self.devices.pop(dev_fd, None)
+        if dev is None:
+            return
+        self.paths.discard(dev.path)
+        self._release_device_keys(dev_fd)
+        if ungrab and dev.grabbed:
+            try:
+                fcntl.ioctl(dev_fd, EVIOCGRAB, 0)
+            except OSError:
+                pass
+        try:
+            os.close(dev_fd)
+        except OSError:
+            pass
+        print(f"Released {dev.path}: {dev.name}", flush=True)
+
+    def _destroy_uinput(self) -> None:
+        if self.uinput_fd is None:
+            return
+        try:
+            fcntl.ioctl(self.uinput_fd, UI_DEV_DESTROY)
+        except OSError:
+            pass
+        try:
+            os.close(self.uinput_fd)
+        except OSError:
+            pass
+        self.uinput_fd = None
+
+    def cleanup(self) -> None:
+        """Release all keyboards and destroy virtual device."""
+        for dev_fd in list(self.devices):
+            self.remove_device(dev_fd, ungrab=True)
+        self._destroy_uinput()
+        try:
+            state_file_path().unlink(missing_ok=True)
+        except OSError:
+            pass
+
+    def toggle_lock_mode(self) -> None:
+        """Flip Fn-Lock mode, persist state, and notify user."""
+        if not self.master_enabled:
+            return
+        self.lock_mode = not self.lock_mode
+        write_state(self.lock_mode, self.master_enabled)
+        notify_toggle(self.lock_mode)
+        print(
+            f"Lock mode {'ENABLED' if self.lock_mode else 'DISABLED'}",
+            flush=True,
+        )
+
+    @staticmethod
+    def _drain_fd(fd: int) -> None:
+        while True:
+            try:
+                if not os.read(fd, EVENT_STRUCT.size * 64):
+                    break
+            except OSError:
+                break
+
+    def set_master_enabled(self, enabled: bool) -> None:
+        """Enable or disable virtual remapping and KWin InputActions gestures."""
+        if enabled == self.master_enabled:
+            return
+
+        self.rctrl_down_time = None
+        self.rctrl_dirty = False
+        self.last_tap_up_time = None
+
+        if enabled:
+            self.uinput_fd = create_uinput_device()
+            self.master_enabled = True
+            for dev_fd in list(self.devices):
+                dev = self.devices.get(dev_fd)
+                if dev is None:
+                    continue
+                dev.frame.clear()
+                self._drain_fd(dev.fd)
+                try:
+                    if not dev.grabbed:
+                        fcntl.ioctl(dev.fd, EVIOCGRAB, 1)
+                        dev.grabbed = True
+                        print(f"Grabbed {dev.path}: {dev.name}", flush=True)
+                except OSError:
+                    self.remove_device(dev_fd, ungrab=False)
+            self.scan_devices()
+        else:
+            for dev_fd in list(self.devices):
+                dev = self.devices.get(dev_fd)
+                if dev is None:
+                    continue
+                self._release_device_keys(dev_fd)
+                dev.frame.clear()
+                if dev.grabbed:
+                    try:
+                        fcntl.ioctl(dev.fd, EVIOCGRAB, 0)
+                    except OSError:
+                        pass
+                    dev.grabbed = False
+                    print(f"Ungrabbed (passive) {dev.path}: {dev.name}", flush=True)
+            self._destroy_uinput()
+            self.master_enabled = False
+
+        set_kwin_gestures(enabled)
+        write_state(self.lock_mode, self.master_enabled)
+        notify_master_toggle(self.master_enabled, self.lock_mode)
+        print(
+            f"Master input tweaks {'ENABLED' if self.master_enabled else 'DISABLED'}",
+            flush=True,
+        )
+
+    def toggle_master(self) -> None:
+        """Toggle master enabled/disabled state."""
+        self.set_master_enabled(not self.master_enabled)
+
+    def _update_double_tap(self, code: int, value: int, now: float) -> None:
+        if code == KEY_RIGHTCTRL:
+            if value == 1:
+                self.rctrl_down_time = now
+                self.rctrl_dirty = False
+            elif value == 0:
+                down_t = self.rctrl_down_time
+                dirty = self.rctrl_dirty
+                self.rctrl_down_time = None
+                self.rctrl_dirty = False
+
+                if down_t is not None and not dirty and (now - down_t) <= MAX_TAP_DURATION:
+                    if (
+                        self.last_tap_up_time is not None
+                        and (down_t - self.last_tap_up_time) <= DOUBLE_TAP_WINDOW
+                    ):
+                        self.last_tap_up_time = None
+                        self.toggle_lock_mode()
+                    else:
+                        self.last_tap_up_time = now
+                else:
+                    self.last_tap_up_time = None
+            return
+
+        if value == 1:
+            if self.rctrl_down_time is not None:
+                self.rctrl_dirty = True
+            self.last_tap_up_time = None
+
+    def _process_frame(self, dev: GrabbedDevice) -> None:
+        if not dev.frame:
+            return
+        now = time.monotonic()
+        master_toggled = False
+
+        if not self.master_enabled:
+            for _, _, ev_type, code, value in dev.frame:
+                if ev_type == EV_KEY and self.chord.update(code, value, now):
+                    master_toggled = True
+            dev.frame.clear()
+            if master_toggled:
+                self.toggle_master()
+            return
+
+        remapped_in_frame = False
+        output_events: list[tuple[int, int, int, int, int]] = []
+
+        for sec, usec, ev_type, code, value in dev.frame:
+            if ev_type != EV_KEY:
+                output_events.append((sec, usec, ev_type, code, value))
+                continue
+
+            if value == 2:
+                # Let the compositor handle key repeat cleanly instead of forwarding raw repeats
+                continue
+
+            if code in MODIFIER_KEYS:
+                if value == 0:
+                    self.held_modifiers.discard((dev.fd, code))
+                else:
+                    self.held_modifiers.add((dev.fd, code))
+
+            if self.chord.update(code, value, now):
+                master_toggled = True
+
+            self._update_double_tap(code, value, now)
+
+            if value == 1:
+                if self.lock_mode and code in REMAP_KEYS and not self.held_modifiers:
+                    out_code = REMAP_KEYS[code]
+                    self.active_remaps[(dev.fd, code)] = out_code
+                    remapped_in_frame = True
+                else:
+                    out_code = code
+                self.pressed_out_keys[(dev.fd, code)] = out_code
+            else:
+                if (dev.fd, code) in self.active_remaps:
+                    out_code = self.active_remaps[(dev.fd, code)]
+                    remapped_in_frame = True
+                    del self.active_remaps[(dev.fd, code)]
+                else:
+                    out_code = code
+                self.pressed_out_keys.pop((dev.fd, code), None)
+
+            output_events.append((sec, usec, EV_KEY, out_code, value))
+
+        if any(ev_type == EV_KEY for _, _, ev_type, _, _ in output_events):
+            for sec, usec, ev_type, code, value in output_events:
+                if remapped_in_frame and ev_type == EV_MSC and code == MSC_SCAN:
+                    continue
+                self._emit_raw(sec, usec, ev_type, code, value)
+
+        dev.frame.clear()
+        if master_toggled:
+            self.toggle_master()
+
+    def handle_device_read(self, dev: GrabbedDevice) -> None:
+        """Read pending input_event packets from a watched device."""
+        chunk_size = EVENT_STRUCT.size * 64
+        while dev.fd in self.devices:
+            try:
+                data = os.read(dev.fd, chunk_size)
+            except OSError as exc:
+                if exc.errno in (errno.EAGAIN, errno.EWOULDBLOCK):
+                    break
+                self.remove_device(dev.fd, ungrab=False)
+                return
+
+            if not data:
+                self.remove_device(dev.fd, ungrab=False)
+                return
+
+            usable = len(data) - (len(data) % EVENT_STRUCT.size)
+            for offset in range(0, usable, EVENT_STRUCT.size):
+                if dev.fd not in self.devices:
+                    return
+                sec, usec, ev_type, code, value = EVENT_STRUCT.unpack_from(data, offset)
+                if ev_type == EV_SYN and code == 3:  # SYN_DROPPED
+                    dev.frame.clear()
+                    if self.master_enabled:
+                        self._sync_device_keys(dev)
+                    continue
+                dev.frame.append((sec, usec, ev_type, code, value))
+                if ev_type == EV_SYN and code == SYN_REPORT:
+                    was_enabled = self.master_enabled
+                    self._process_frame(dev)
+                    if self.master_enabled != was_enabled:
+                        return
+
+    def handle_uinput_led(self) -> None:
+        """Forward EV_LED updates from compositor to all grabbed keyboards."""
+        if self.uinput_fd is None:
+            return
+        while True:
+            try:
+                data = os.read(self.uinput_fd, EVENT_STRUCT.size * 16)
+            except OSError as exc:
+                if exc.errno in (errno.EAGAIN, errno.EWOULDBLOCK):
+                    break
+                return
+            if not data:
+                return
+            usable = len(data) - (len(data) % EVENT_STRUCT.size)
+            for offset in range(0, usable, EVENT_STRUCT.size):
+                pkt = data[offset : offset + EVENT_STRUCT.size]
+                _, _, ev_type, _, _ = EVENT_STRUCT.unpack(pkt)
+                if ev_type == EV_LED:
+                    for dev_fd in list(self.devices):
+                        try:
+                            os.write(dev_fd, pkt)
+                        except OSError:
+                            pass
+
+
+def main() -> int:
+    if "--status" in sys.argv:
+        try:
+            print(state_file_path().read_text().strip())
+        except OSError:
+            print("stopped")
+        return 0
+
+    signal.signal(signal.SIGCHLD, signal.SIG_IGN)
+    uinput_fd = create_uinput_device()
+    remapper = FnLockRemapper(uinput_fd)
+    running = True
+    pending_lock_toggle = False
+    pending_master_toggle = False
+
+    wake_r, wake_w = os.pipe()
+    os.set_blocking(wake_r, False)
+    os.set_blocking(wake_w, False)
+    signal.set_wakeup_fd(wake_w, warn_on_full_buffer=False)
+
+    def stop_handler(_signum: int, _frame: object) -> None:
+        nonlocal running
+        running = False
+
+    def toggle_handler(_signum: int, _frame: object) -> None:
+        nonlocal pending_lock_toggle
+        pending_lock_toggle = True
+
+    def master_toggle_handler(_signum: int, _frame: object) -> None:
+        nonlocal pending_master_toggle
+        pending_master_toggle = True
+
+    signal.signal(signal.SIGINT, stop_handler)
+    signal.signal(signal.SIGTERM, stop_handler)
+    signal.signal(signal.SIGUSR1, toggle_handler)
+    signal.signal(signal.SIGUSR2, master_toggle_handler)
+
+    try:
+        time.sleep(0.15)
+        remapper.scan_devices()
+        last_scan = time.monotonic()
+
+        while running:
+            watch_fds = [wake_r, *remapper.devices.keys()]
+            if remapper.uinput_fd is not None:
+                watch_fds.append(remapper.uinput_fd)
+            try:
+                readable, _, _ = select.select(watch_fds, [], [], RESCAN_INTERVAL)
+            except InterruptedError:
+                readable = []
+
+            for fd in readable:
+                if fd == wake_r:
+                    try:
+                        os.read(wake_r, 64)
+                    except OSError:
+                        pass
+                elif remapper.uinput_fd is not None and fd == remapper.uinput_fd:
+                    remapper.handle_uinput_led()
+                elif fd in remapper.devices:
+                    remapper.handle_device_read(remapper.devices[fd])
+
+            if pending_master_toggle:
+                pending_master_toggle = False
+                remapper.toggle_master()
+            if pending_lock_toggle:
+                pending_lock_toggle = False
+                remapper.toggle_lock_mode()
+
+            now = time.monotonic()
+            if (now - last_scan) >= RESCAN_INTERVAL:
+                remapper.scan_devices()
+                last_scan = now
+    finally:
+        signal.set_wakeup_fd(-1)
+        for pfd in (wake_r, wake_w):
+            try:
+                os.close(pfd)
+            except OSError:
+                pass
+        remapper.cleanup()
+
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
+'''
 
 # ---------------------------------------------------------------------------
 # Wired Audio Split (HDA indep_hp) constants
@@ -255,7 +1072,7 @@ APPS = {
     },
 }
 
-SYSTEM_FIXERS = ("gestures", "wired-audio-split")
+SYSTEM_FIXERS = ("gestures", "wired-audio-split", "fnlock-remap")
 ALL_COMPONENTS = (*APPS.keys(), *SYSTEM_FIXERS)
 
 
@@ -938,6 +1755,24 @@ def _is_kwin_gestures_loaded() -> bool:
     return res.returncode == 0 and res.stdout.strip().lower() == "true"
 
 
+def _is_kwin_gestures_installed() -> bool:
+    candidates: list[Path] = []
+    if shutil.which("qtpaths6"):
+        res = subprocess.run(
+            ["qtpaths6", "--query", "QT_INSTALL_PLUGINS"],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        if res.returncode == 0 and res.stdout.strip():
+            candidates.append(Path(res.stdout.strip()) / "kwin" / "effects" / "plugins" / "kwin_gestures.so")
+    candidates.extend([
+        Path("/usr/lib/x86_64-linux-gnu/qt6/plugins/kwin/effects/plugins/kwin_gestures.so"),
+        Path("/usr/lib/qt6/plugins/kwin/effects/plugins/kwin_gestures.so"),
+    ])
+    return any(p.is_file() for p in candidates)
+
+
 def _sync_and_build_inputactions() -> bool:
     INPUTACTIONS_SRC_DIR.parent.mkdir(parents=True, exist_ok=True)
     if not (INPUTACTIONS_SRC_DIR / ".git").exists():
@@ -982,9 +1817,10 @@ def install_gestures_fixer(dry_run: bool = False, rebuild: bool = False) -> bool
         return False
 
     was_loaded = _is_kwin_gestures_loaded()
+    already_installed = was_loaded or _is_kwin_gestures_installed()
     missing_pkgs = [pkg for pkg in INPUTACTIONS_PACKAGES if not is_deb_package_installed(pkg)]
     need_group = not _user_in_input_group()
-    need_build = rebuild or not was_loaded
+    need_build = rebuild or not already_installed
 
     if dry_run:
         if missing_pkgs:
@@ -1081,6 +1917,179 @@ def uninstall_gestures_fixer(dry_run: bool = False) -> None:
     if shutil.which("qdbus6"):
         subprocess.run(["qdbus6", "org.kde.KWin", "/Effects", "org.kde.kwin.Effects.unloadEffect", "kwin_gestures"], check=False)
     print("    [✓] Disabled and unloaded kwin_gestures.")
+
+
+# ---------------------------------------------------------------------------
+# Embedded Fixer 3: Fn-Lock Remapper & Input Safeguards (fnlock-remap)
+# ---------------------------------------------------------------------------
+
+def _find_stuck_input_keys() -> list[tuple[str, str, list[int]]]:
+    """Scan /dev/input/event* via EVIOCGKEY and return any devices with keys held down."""
+    eviocgname = (2 << 30) | (256 << 16) | (ord("E") << 8) | 0x06
+    eviocgkey = (2 << 30) | (96 << 16) | (ord("E") << 8) | 0x18
+    stuck: list[tuple[str, str, list[int]]] = []
+    input_dir = Path("/dev/input")
+    if not input_dir.is_dir():
+        return stuck
+    entries = sorted(
+        (p.name for p in input_dir.iterdir() if re.fullmatch(r"event\d+", p.name)),
+        key=lambda s: int(s[5:]),
+    )
+    for entry in entries:
+        path = f"/dev/input/{entry}"
+        try:
+            fd = os.open(path, os.O_RDONLY | os.O_NONBLOCK)
+        except OSError:
+            continue
+        try:
+            nbuf = bytearray(256)
+            nlen = fcntl.ioctl(fd, eviocgname, nbuf)
+            name = bytes(nbuf[:nlen]).split(b"\x00", 1)[0].decode("utf-8", errors="replace")
+            if name == "fnlock-virtual-keyboard":
+                continue
+            kbuf = bytearray(96)
+            fcntl.ioctl(fd, eviocgkey, kbuf)
+            kmask = int.from_bytes(kbuf, "little")
+            pressed = [code for code in range(768) if (kmask >> code) & 1]
+            if pressed:
+                stuck.append((path, name, pressed))
+        except OSError:
+            pass
+        finally:
+            os.close(fd)
+    return stuck
+
+
+def install_fnlock_remap_fixer(dry_run: bool = False) -> bool:
+    """Install/repair hardened fnlock-remap daemon, uinput udev rules, and stuck-key checks."""
+    print("\n==> Configuring Fn-Lock Remapper & Keyboard Input Safeguards (fnlock-remap)")
+
+    if os.geteuid() == 0:
+        print("    [!] Run installer.py as your normal desktop user (not root) to configure user systemd units.")
+        return False
+
+    need_group = not _user_in_input_group()
+    need_udev = not (FNLOCK_UINPUT_UDEV_PATH.is_file() and _read_text_safe(FNLOCK_UINPUT_UDEV_PATH) == FNLOCK_UINPUT_UDEV_RULE.strip())
+    need_mod_conf = not (FNLOCK_UINPUT_MODULES_PATH.is_file() and _read_text_safe(FNLOCK_UINPUT_MODULES_PATH) == "uinput")
+    need_modprobe = not Path("/dev/uinput").exists()
+    script_text = FNLOCK_REMAP_SCRIPT.lstrip("\n")
+    if not script_text.endswith("\n"):
+        script_text += "\n"
+    need_script = not (FNLOCK_REMAP_BIN_PATH.is_file() and FNLOCK_REMAP_BIN_PATH.read_text(encoding="utf-8", errors="replace") == script_text)
+    need_unit = not (FNLOCK_REMAP_SERVICE_PATH.is_file() and FNLOCK_REMAP_SERVICE_PATH.read_text(encoding="utf-8", errors="replace") == FNLOCK_REMAP_SERVICE_UNIT)
+
+    if dry_run:
+        if need_group:
+            print("    [dry-run] Would add current user to 'input' group")
+        if need_mod_conf or need_modprobe:
+            print(f"    [dry-run] Would ensure uinput kernel module and {FNLOCK_UINPUT_MODULES_PATH}")
+        if need_udev:
+            print(f"    [dry-run] Would install uinput udev rule at {FNLOCK_UINPUT_UDEV_PATH}")
+        if need_script:
+            print(f"    [dry-run] Would install/update hardened {FNLOCK_REMAP_BIN_PATH}")
+        else:
+            print(f"    [✓] {FNLOCK_REMAP_BIN_PATH} already up to date.")
+        if need_unit:
+            print(f"    [dry-run] Would install/update {FNLOCK_REMAP_SERVICE_PATH}")
+        else:
+            print(f"    [✓] {FNLOCK_REMAP_SERVICE_PATH} already up to date.")
+        print("    [dry-run] Would enable/restart fnlock-remap.service and check for stuck input keys")
+        return True
+
+    added_group = False
+    uinput_accessible = os.access("/dev/uinput", os.R_OK | os.W_OK)
+    if need_group or need_udev or need_mod_conf or need_modprobe:
+        try:
+            if need_group:
+                username = pwd.getpwuid(os.getuid()).pw_name
+                print(f"    [*] Adding '{username}' to the 'input' group...")
+                if run_privileged(["usermod", "-aG", "input", username]).returncode == 0:
+                    added_group = True
+            if need_mod_conf:
+                _write_root_file(FNLOCK_UINPUT_MODULES_PATH, "uinput\n", "0644")
+            if need_modprobe:
+                run_privileged(["modprobe", "uinput"], check=False)
+            if need_udev:
+                _write_root_file(FNLOCK_UINPUT_UDEV_PATH, FNLOCK_UINPUT_UDEV_RULE, "0644")
+                run_privileged(["udevadm", "control", "--reload-rules"], check=False)
+                run_privileged(["udevadm", "trigger", "--subsystem-match=misc", "--name-match=uinput"], check=False)
+        except subprocess.CalledProcessError as exc:
+            if uinput_accessible:
+                print(f"    [!] Privileged uinput setup skipped ({exc}); /dev/uinput is currently accessible.")
+            else:
+                print(f"    [!] Failed to configure /dev/uinput permissions: {exc}")
+                return False
+
+    FNLOCK_REMAP_BIN_PATH.parent.mkdir(parents=True, exist_ok=True)
+    if need_script:
+        FNLOCK_REMAP_BIN_PATH.write_text(script_text, encoding="utf-8")
+        os.chmod(FNLOCK_REMAP_BIN_PATH, 0o755)
+        print(f"    [✓] Installed/updated {FNLOCK_REMAP_BIN_PATH}")
+    else:
+        print(f"    [✓] {FNLOCK_REMAP_BIN_PATH} already matches hardened version.")
+
+    FNLOCK_REMAP_SERVICE_PATH.parent.mkdir(parents=True, exist_ok=True)
+    if need_unit:
+        FNLOCK_REMAP_SERVICE_PATH.write_text(FNLOCK_REMAP_SERVICE_UNIT, encoding="utf-8")
+        print(f"    [✓] Installed/updated {FNLOCK_REMAP_SERVICE_PATH}")
+    else:
+        print(f"    [✓] {FNLOCK_REMAP_SERVICE_PATH} already up to date.")
+
+    if shutil.which("systemctl"):
+        subprocess.run(["systemctl", "--user", "daemon-reload"], check=False)
+        if need_script or need_unit:
+            subprocess.run(["systemctl", "--user", "enable", "fnlock-remap.service"], check=False)
+            subprocess.run(["systemctl", "--user", "restart", "fnlock-remap.service"], check=False)
+        else:
+            subprocess.run(["systemctl", "--user", "enable", "--now", "fnlock-remap.service"], check=False)
+        time.sleep(0.5)
+        active = run_cmd_capture(["systemctl", "--user", "is-active", "fnlock-remap.service"], check=False)
+        if active.stdout.strip() != "active":
+            print("    [!] fnlock-remap.service is not active; check 'journalctl --user -u fnlock-remap.service'.")
+            return False
+        print("    [✓] fnlock-remap.service is active (Double-tap Right Ctrl = Fn-Lock, Left Ctrl+Left Alt = Master Bypass).")
+
+    stuck = _find_stuck_input_keys()
+    if stuck:
+        print("    [!] Warning: physical input device(s) currently reporting held keys:")
+        for path, name, codes in stuck:
+            print(f"        - {path} ({name}): keycodes={codes}")
+        print("        If you aren't holding those keys, unplug/replug that USB receiver to clear stuck firmware state.")
+    else:
+        print("    [✓] Stuck-key check passed: 0 physical input devices holding phantom keys.")
+
+    if added_group:
+        print("    [!] Note: Log out & back in once so 'input' group membership takes full effect.")
+    return True
+
+
+def uninstall_fnlock_remap_fixer(dry_run: bool = False) -> None:
+    """Stop, disable, and remove fnlock-remap service and uinput rules."""
+    print("\n==> Removing Fn-Lock Remapper (fnlock-remap)")
+    if dry_run:
+        for p in (FNLOCK_REMAP_SERVICE_PATH, FNLOCK_REMAP_BIN_PATH, FNLOCK_UINPUT_UDEV_PATH, FNLOCK_UINPUT_MODULES_PATH):
+            if p.exists():
+                print(f"    [dry-run] Would remove {p}")
+        return
+
+    if shutil.which("systemctl"):
+        subprocess.run(["systemctl", "--user", "disable", "--now", "fnlock-remap.service"], check=False)
+    for path in (FNLOCK_REMAP_SERVICE_PATH, FNLOCK_REMAP_BIN_PATH):
+        if path.exists():
+            path.unlink()
+            print(f"    [✓] Removed {path}")
+    if shutil.which("systemctl"):
+        subprocess.run(["systemctl", "--user", "daemon-reload"], check=False)
+
+    udev_removed = False
+    for root_path in (FNLOCK_UINPUT_UDEV_PATH, FNLOCK_UINPUT_MODULES_PATH):
+        if root_path.exists():
+            run_privileged(["rm", "-f", str(root_path)], check=False)
+            print(f"    [✓] Removed {root_path}")
+            udev_removed = True
+    if udev_removed:
+        run_privileged(["udevadm", "control", "--reload-rules"], check=False)
+    print("    [✓] Removed fnlock-remap.")
 
 
 # ---------------------------------------------------------------------------
@@ -1652,6 +2661,7 @@ def install_all(args: argparse.Namespace) -> int:
     selected_apps = [c for c in selected_all if c in APPS]
     run_gestures = ("gestures" in selected_all) and not args.skip_gestures
     run_audio_split = ("wired-audio-split" in selected_all) and not args.skip_audio_split
+    run_fnlock_remap = ("fnlock-remap" in selected_all) and not args.skip_fnlock_remap
 
     print(f"[*] Unified Installer & Auto-Fixer from: {SCRIPT_DIR}")
     print(f"[*] Target bin directory    : {args.bin_dir}")
@@ -1730,6 +2740,9 @@ def install_all(args: argparse.Namespace) -> int:
     if run_audio_split:
         install_wired_audio_split_fixer(dry_run=args.dry_run, force=args.force_audio_split)
 
+    if run_fnlock_remap:
+        install_fnlock_remap_fixer(dry_run=args.dry_run)
+
     path_entries = [os.path.normpath(p) for p in os.environ.get("PATH", "").split(":") if p]
     if selected_apps and os.path.normpath(args.bin_dir) not in path_entries:
         print(
@@ -1739,7 +2752,13 @@ def install_all(args: argparse.Namespace) -> int:
         )
 
     print("\n[✓] All selected installations and auto-fixes complete!")
-    for item in selected_apps + (["gestures"] if run_gestures else []) + (["wired-audio-split"] if run_audio_split else []):
+    installed_summary = (
+        selected_apps
+        + (["gestures"] if run_gestures else [])
+        + (["wired-audio-split"] if run_audio_split else [])
+        + (["fnlock-remap"] if run_fnlock_remap else [])
+    )
+    for item in installed_summary:
         print(f"    - {item}")
     return 0
 
@@ -1805,6 +2824,9 @@ def uninstall_all(args: argparse.Namespace) -> int:
     if "wired-audio-split" in selected_all and not args.skip_audio_split:
         uninstall_wired_audio_split_fixer(dry_run=args.dry_run)
 
+    if "fnlock-remap" in selected_all and not args.skip_fnlock_remap:
+        uninstall_fnlock_remap_fixer(dry_run=args.dry_run)
+
     print("[✓] Uninstall finished.")
     return 0
 
@@ -1843,6 +2865,7 @@ def main() -> int:
     parser.add_argument("--skip-dock-apply", action="store_true", help="Skip applying customize-dock styling")
     parser.add_argument("--skip-gestures", action="store_true", help="Skip touchpad & mouse gesture setup")
     parser.add_argument("--skip-audio-split", action="store_true", help="Skip wired headphone/speaker audio split setup")
+    parser.add_argument("--skip-fnlock-remap", action="store_true", help="Skip Fn-Lock remapper & keyboard input safeguard setup")
     parser.add_argument("--rebuild-gestures", action="store_true", help="Force rebuilding InputActions/kwin even if loaded")
     parser.add_argument("--force-audio-split", action="store_true", help="Force re-applying wired audio split even if active")
     parser.add_argument("--dry-run", action="store_true", help="Preview actions without modifying any files")
