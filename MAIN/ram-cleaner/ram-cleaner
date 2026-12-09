@@ -589,6 +589,143 @@ def terminate_candidate(candidate, dry_run=False):
         return "needs_sudo", killed_count
     return "done", killed_count
 
+def _get_user_run_context():
+    """Returns (uid, gid, env) for running user-session GUI/systemd commands safely even under sudo."""
+    env = os.environ.copy()
+    if os.geteuid() != 0:
+        return None, None, env
+
+    sudo_uid = os.environ.get("SUDO_UID")
+    sudo_gid = os.environ.get("SUDO_GID")
+    if not sudo_uid:
+        return 0, 0, None
+
+    uid = int(sudo_uid)
+    gid = int(sudo_gid) if sudo_gid else uid
+    try:
+        pw = pwd.getpwuid(uid)
+        env["HOME"] = pw.pw_dir
+        env["USER"] = pw.pw_name
+        env["LOGNAME"] = pw.pw_name
+    except KeyError:
+        pass
+
+    runtime_dir = f"/run/user/{uid}"
+    env.setdefault("XDG_RUNTIME_DIR", runtime_dir)
+    bus_path = f"{runtime_dir}/bus"
+    if os.path.exists(bus_path):
+        env.setdefault("DBUS_SESSION_BUS_ADDRESS", f"unix:path={bus_path}")
+    return uid, gid, env
+
+def _make_drop_privs_fn(uid, gid):
+    """Creates a preexec_fn to drop root privileges back to the desktop user."""
+    if uid is None or gid is None or os.geteuid() != 0:
+        return None
+    def _drop():
+        os.setgid(gid)
+        os.setuid(uid)
+    return _drop
+
+def _build_browser_restore_cmd(candidate):
+    """Builds a session-preserving relaunch command for a running browser."""
+    orig_cmd = candidate.launch_cmds[0] if candidate.launch_cmds else []
+    preferred_bin = BROWSER_LAUNCHER_MAP.get(candidate.key)
+    exe = shutil.which(preferred_bin) if preferred_bin else None
+    if not exe and orig_cmd:
+        exe = orig_cmd[0]
+    if not exe:
+        return []
+
+    preserved_flags = []
+    for arg in orig_cmd[1:]:
+        if arg.startswith("-") and arg not in ("--restore-last-session", "--no-startup-window"):
+            preserved_flags.append(arg)
+
+    cmd = [exe] + preserved_flags
+    if candidate.key in CHROMIUM_BROWSER_IDS:
+        cmd.append("--restore-last-session")
+    return cmd
+
+def reset_browser_candidate(candidate, dry_run=False):
+    """Gracefully closes a bloated browser and relaunches it with open tabs restored."""
+    restore_cmd = _build_browser_restore_cmd(candidate)
+    if not restore_cmd:
+        return "error", "Could not determine browser executable."
+
+    uid, gid, user_env = _get_user_run_context()
+    if user_env is None:
+        return "needs_user", "Refusing to relaunch GUI browser as direct root without SUDO_UID."
+
+    if dry_run:
+        return "dry_run", " ".join(restore_cmd)
+
+    target_pids = candidate.main_pids or candidate.pids[:1]
+    for pid in target_pids:
+        try:
+            psutil.Process(pid).terminate()
+        except (psutil.NoSuchProcess, psutil.AccessDenied):
+            pass
+
+    deadline = time.time() + 6.0
+    while time.time() < deadline:
+        if not any(psutil.pid_exists(p) for p in candidate.pids):
+            break
+        time.sleep(0.2)
+
+    still_alive = [p for p in candidate.pids if psutil.pid_exists(p)]
+    if still_alive:
+        for pid in still_alive:
+            try:
+                psutil.Process(pid).terminate()
+            except (psutil.NoSuchProcess, psutil.AccessDenied):
+                pass
+        time.sleep(1.5)
+        if any(psutil.pid_exists(p) for p in candidate.pids):
+            return "timeout", "Browser processes still exiting; skipped relaunch to protect profile."
+
+    try:
+        subprocess.Popen(
+            restore_cmd,
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            start_new_session=True,
+            env=user_env,
+            preexec_fn=_make_drop_privs_fn(uid, gid),
+        )
+        time.sleep(2.0)
+        return "done", " ".join(restore_cmd)
+    except Exception as e:
+        return "error", str(e)
+
+def reset_portal_candidate(candidate, dry_run=False):
+    """Restarts a bloated XDG desktop portal daemon via systemd --user."""
+    if dry_run:
+        return "dry_run", candidate.systemd_unit or "SIGTERM"
+
+    uid, gid, user_env = _get_user_run_context()
+    if candidate.systemd_unit and user_env is not None:
+        try:
+            res = subprocess.run(
+                ["systemctl", "--user", "restart", candidate.systemd_unit],
+                capture_output=True, text=True, timeout=5,
+                env=user_env,
+                preexec_fn=_make_drop_privs_fn(uid, gid),
+            )
+            if res.returncode == 0:
+                time.sleep(0.4)
+                return "done", f"restarted {candidate.systemd_unit}"
+        except Exception:
+            pass
+
+    for pid in candidate.pids:
+        try:
+            psutil.Process(pid).terminate()
+        except (psutil.NoSuchProcess, psutil.AccessDenied):
+            pass
+    time.sleep(0.4)
+    return "done", "terminated (auto-respawns on demand)"
+
 def render_ram_bar(used_bytes, total_bytes, width=22):
     """Renders a colored ASCII progress bar representing RAM usage."""
     ratio = min(max(used_bytes / total_bytes, 0.0), 1.0)
@@ -608,12 +745,14 @@ def render_ram_bar(used_bytes, total_bytes, width=22):
 def print_header(target_gb):
     vm = psutil.virtual_memory()
     used_gb = vm.used / (1024**3)
+    avail_gb = vm.available / (1024**3)
     needed_gb = max(0.0, used_gb - target_gb)
     
     print(f"\n{Colors.BOLD}{Colors.CYAN}{'=' * 68}{Colors.RESET}")
     print(f"{Colors.BOLD}{Colors.CYAN}            ⚡  RAM CLEANER & MEMORY OPTIMIZER  ⚡{Colors.RESET}")
     print(f"{Colors.BOLD}{Colors.CYAN}{'=' * 68}{Colors.RESET}")
     print(f"  {Colors.BOLD}Current Memory :{Colors.RESET} {render_ram_bar(vm.used, vm.total)}")
+    print(f"  {Colors.BOLD}Available RAM  :{Colors.RESET} {Colors.CYAN}{avail_gb:.2f} GB{Colors.RESET} (reclaimable cache + free)")
     print(f"  {Colors.BOLD}Target Goal    :{Colors.RESET} {Colors.GREEN}{target_gb:.2f} GB{Colors.RESET}")
     if needed_gb > 0:
         print(f"  {Colors.BOLD}Need to Free   :{Colors.RESET} {Colors.YELLOW}{needed_gb:.2f} GB{Colors.RESET}")
@@ -621,9 +760,76 @@ def print_header(target_gb):
         print(f"  {Colors.BOLD}Status         :{Colors.RESET} {Colors.GREEN}✓ Memory is already below target!{Colors.RESET}")
     print(f"{Colors.CYAN}{'-' * 68}{Colors.RESET}\n")
 
+def print_resettable_table(reset_browsers, reset_portals):
+    """Prints browsers and bloated desktop portals eligible for non-destructive reset."""
+    combined = reset_browsers + reset_portals
+    if not combined:
+        return
+    print(f"\n{Colors.BOLD}Resettable Bloated Browsers & Portals (Keeps Tabs / Session):{Colors.RESET}")
+    print(f"{'#':<3} | {'Process / Service':<34} | {'PIDs':<5} | {'PSS (MB)':<12} | {'Category'}")
+    print("-" * 68)
+    for idx, item in enumerate(combined, 1):
+        badge = f"{Colors.MAGENTA}[Browser]{Colors.RESET}" if item.group_type == "browser" else f"{Colors.CYAN}[Portal]{Colors.RESET}"
+        print(f"{idx:<3} | {item.display_name[:34]:<34} | {len(item.pids):<5} | {item.total_mb:>9.1f} MB | {badge}")
+    total_mb = sum(i.total_mb for i in combined)
+    print("-" * 68)
+    print(f"{Colors.BOLD}Total Resettable Footprint: {Colors.CYAN}{total_mb / 1024:.2f} GB ({total_mb:.1f} MB){Colors.RESET}\n")
+
+def run_reset_actions(browsers_to_reset, portals_to_reset, dry_run=False):
+    """Executes non-destructive resets for bloated browsers and desktop portals."""
+    if not browsers_to_reset and not portals_to_reset:
+        print(f"{Colors.GREEN}[✓] No running browsers or bloated portals need a reset.{Colors.RESET}")
+        return
+
+    print(f"\n{Colors.BOLD}{Colors.MAGENTA}[↻] Resetting bloated browsers/portals (non-destructive)...{Colors.RESET}")
+    for b in browsers_to_reset:
+        print(f"    - Resetting {Colors.BOLD}{b.display_name}{Colors.RESET} ({b.total_mb:.1f} MB across {len(b.pids)} procs)...", end="", flush=True)
+        status, info = reset_browser_candidate(b, dry_run=dry_run)
+        if status == "dry_run":
+            print(f" {Colors.CYAN}[DRY-RUN: {info}]{Colors.RESET}")
+        elif status == "done":
+            print(f" {Colors.GREEN}[RESTORED TABS]{Colors.RESET}")
+        else:
+            print(f" {Colors.YELLOW}[{status.upper()}: {info}]{Colors.RESET}")
+
+    for p in portals_to_reset:
+        print(f"    - Restarting {Colors.BOLD}{p.display_name[:34]}{Colors.RESET} ({p.total_mb:.1f} MB)...", end="", flush=True)
+        status, info = reset_portal_candidate(p, dry_run=dry_run)
+        if status == "dry_run":
+            print(f" {Colors.CYAN}[DRY-RUN: {info}]{Colors.RESET}")
+        elif status == "done":
+            print(f" {Colors.GREEN}[DONE]{Colors.RESET}")
+        else:
+            print(f" {Colors.YELLOW}[{status.upper()}: {info}]{Colors.RESET}")
+
+def print_cleanup_results(vm_before, vm_after, target_gb, needs_sudo_apps=None):
+    """Prints standardized before/after memory comparison."""
+    initial_used_gb = vm_before.used / (1024**3)
+    after_used_gb = vm_after.used / (1024**3)
+    freed_gb = max(0.0, initial_used_gb - after_used_gb)
+
+    print(f"\n{Colors.BOLD}{Colors.CYAN}{'=' * 68}{Colors.RESET}")
+    print(f"{Colors.BOLD}{Colors.CYAN}                      CLEANUP RESULTS                      {Colors.RESET}")
+    print(f"{Colors.BOLD}{Colors.CYAN}{'=' * 68}{Colors.RESET}")
+    print(f"  {Colors.BOLD}RAM Before :{Colors.RESET} {render_ram_bar(vm_before.used, vm_before.total)}")
+    print(f"  {Colors.BOLD}RAM After  :{Colors.RESET} {render_ram_bar(vm_after.used, vm_after.total)}")
+    print(f"  {Colors.BOLD}RAM Freed  :{Colors.RESET} {Colors.GREEN}{freed_gb:.2f} GB ({freed_gb * 1024:.0f} MB){Colors.RESET}")
+    print(f"{Colors.CYAN}{'-' * 68}{Colors.RESET}")
+
+    if after_used_gb <= target_gb:
+        print(f"\n{Colors.BOLD}{Colors.GREEN}✓ SUCCESS: Memory usage successfully brought down to {after_used_gb:.2f} GB (below {target_gb:.2f} GB target)!{Colors.RESET}\n")
+    else:
+        print(f"\n{Colors.BOLD}{Colors.YELLOW}ℹ Memory currently at {after_used_gb:.2f} GB.{Colors.RESET}")
+        print(f"  Target of {target_gb:.2f} GB is {after_used_gb - target_gb:.2f} GB away.")
+        if needs_sudo_apps:
+            print(f"  {Colors.RED}* Note: {', '.join(needs_sudo_apps)} requires root.{Colors.RESET}")
+            print(f"  {Colors.YELLOW}  Run: sudo ~/.local/bin/ram-cleaner -y -c{Colors.RESET}")
+            print(f"  {Colors.DIM}  (Or install globally: sudo cp ~/.local/bin/ram-cleaner /usr/local/bin/){Colors.RESET}")
+        print(f"  {Colors.DIM}* Note: Active IDE + KDE desktop baseline typically uses ~2.0–3.0 GB while open.{Colors.RESET}\n")
+
 def main():
     parser = argparse.ArgumentParser(
-        description="Clean idle/unnecessary software and scripts to bring RAM down to target goal (e.g. 1.7 - 1.8 GB)."
+        description="Clean idle/unnecessary software, reset bloated browsers/portals, and optimize Linux RAM."
     )
     parser.add_argument(
         "--target", "-t", type=float, default=1.8,
@@ -639,11 +845,23 @@ def main():
     )
     parser.add_argument(
         "--dry-run", "-n", action="store_true",
-        help="Simulate run without actually quitting any applications"
+        help="Simulate run without actually quitting or restarting any applications"
     )
     parser.add_argument(
         "--include-browsers", "-b", action="store_true",
-        help="Include web browsers (Chrome, Firefox, Chromium, Brave) in candidates"
+        help="Include web browsers (Chrome, Firefox, Chromium, Brave) in quit candidates"
+    )
+    parser.add_argument(
+        "--reset-browsers", "-r", action="store_true",
+        help="Gracefully restart running browsers with session restore (--restore-last-session) to clear leaked RAM while keeping open tabs"
+    )
+    parser.add_argument(
+        "--reset-portals", action="store_true",
+        help="Restart bloated desktop portal services (e.g. xdg-desktop-portal-kde > 100 MB)"
+    )
+    parser.add_argument(
+        "--reset", "-R", action="store_true",
+        help="Full non-destructive reset: restart bloated browsers (keeping tabs), restart bloated portals, and drop kernel caches"
     )
     parser.add_argument(
         "--aggressive", action="store_true",
@@ -655,53 +873,65 @@ def main():
     )
     parser.add_argument(
         "--status", "-s", action="store_true",
-        help="Show current memory statistics and candidate apps without making changes"
+        help="Show current memory statistics, candidates, and resettable browsers/portals without making changes"
     )
 
     args = parser.parse_args()
 
-    # Drop caches early if explicitly requested
-    if args.drop_cache:
-        success, msg = drop_kernel_caches()
-        if success:
-            print(f"{Colors.GREEN}[✓] {msg}{Colors.RESET}")
+    do_reset_browsers = args.reset_browsers or args.reset
+    do_reset_portals = args.reset_portals or args.reset
+    do_drop_cache = args.drop_cache or args.reset
+
+    # Drop caches early if explicitly requested (unless dry-run)
+    if do_drop_cache:
+        if args.dry_run:
+            print(f"{Colors.CYAN}[DRY-RUN] Would flush kernel pagecache & directory caches via drop_caches.{Colors.RESET}")
         else:
-            print(f"{Colors.YELLOW}[!] {msg}{Colors.RESET}")
+            success, msg = drop_kernel_caches()
+            if success:
+                print(f"{Colors.GREEN}[✓] {msg}{Colors.RESET}")
+            else:
+                print(f"{Colors.YELLOW}[!] {msg}{Colors.RESET}")
 
     print_header(args.target)
 
-    # Scan processes
-    print(f"{Colors.DIM}[*] Scanning running processes and idle applications...{Colors.RESET}")
+    # Scan processes once for both quittable candidates and resettable browsers/portals
+    print(f"{Colors.DIM}[*] Scanning running processes, browsers, and desktop portals...{Colors.RESET}")
+    ancestors = get_ancestor_pids()
+    proc_data = _collect_process_snapshot()
     candidates = scan_candidates(
         include_browsers=args.include_browsers,
-        aggressive=args.aggressive
+        aggressive=args.aggressive,
+        proc_data=proc_data,
+        ancestors=ancestors,
     )
+    reset_browsers, reset_portals = scan_resettable_targets(proc_data=proc_data, ancestors=ancestors)
 
-    if not candidates:
-        print(f"{Colors.GREEN}[✓] No idle/unnecessary applications detected! Your system is clean.{Colors.RESET}")
-        vm = psutil.virtual_memory()
-        print(f"Current used RAM: {vm.used / (1024**3):.2f} GB\n")
-        return
+    # Print candidate list table if any
+    if candidates:
+        print(f"\n{Colors.BOLD}Detected Quittable Software & Scripts:{Colors.RESET}")
+        print(f"{'#':<3} | {'Application / Script':<34} | {'PIDs':<5} | {'PSS (MB)':<12} | {'Category'}")
+        print("-" * 68)
 
-    # Print candidate list table
-    print(f"\n{Colors.BOLD}Detected Quittable Software & Scripts:{Colors.RESET}")
-    print(f"{'#':<3} | {'Application / Script':<34} | {'PIDs':<5} | {'Memory (MB)':<12} | {'Category'}")
-    print("-" * 68)
-    
-    for idx, c in enumerate(candidates, 1):
-        type_badge = f"{Colors.BLUE}[App]{Colors.RESET}"
-        if c.group_type == "script":
-            type_badge = f"{Colors.YELLOW}[Script]{Colors.RESET}"
-        elif c.group_type == "browser":
-            type_badge = f"{Colors.MAGENTA}[Browser]{Colors.RESET}"
-        elif c.group_type == "leaked_daemon":
-            type_badge = f"{Colors.RED}[Leaked]{Colors.RESET}"
-            
-        print(f"{idx:<3} | {c.display_name:<34} | {len(c.pids):<5} | {c.total_mb:>9.1f} MB | {type_badge}")
+        for idx, c in enumerate(candidates, 1):
+            type_badge = f"{Colors.BLUE}[App]{Colors.RESET}"
+            if c.group_type == "script":
+                type_badge = f"{Colors.YELLOW}[Script]{Colors.RESET}"
+            elif c.group_type == "browser":
+                type_badge = f"{Colors.MAGENTA}[Browser]{Colors.RESET}"
+            elif c.group_type == "leaked_daemon":
+                type_badge = f"{Colors.RED}[Leaked]{Colors.RESET}"
 
-    total_candidate_mb = sum(c.total_mb for c in candidates)
-    print("-" * 68)
-    print(f"{Colors.BOLD}Total Reclaimable Memory from Candidates: {Colors.GREEN}{total_candidate_mb / 1024:.2f} GB ({total_candidate_mb:.1f} MB){Colors.RESET}\n")
+            print(f"{idx:<3} | {c.display_name[:34]:<34} | {len(c.pids):<5} | {c.total_mb:>9.1f} MB | {type_badge}")
+
+        total_candidate_mb = sum(c.total_mb for c in candidates)
+        print("-" * 68)
+        print(f"{Colors.BOLD}Total Reclaimable Memory from Quittable Candidates: {Colors.GREEN}{total_candidate_mb / 1024:.2f} GB ({total_candidate_mb:.1f} MB){Colors.RESET}\n")
+    else:
+        total_candidate_mb = 0.0
+        print(f"{Colors.GREEN}[✓] No idle/unnecessary background apps detected.{Colors.RESET}")
+
+    print_resettable_table(reset_browsers, reset_portals)
 
     if args.status:
         return
@@ -709,14 +939,31 @@ def main():
     vm_before = psutil.virtual_memory()
     initial_used_gb = vm_before.used / (1024**3)
 
-    if initial_used_gb <= args.target:
+    # Non-interactive explicit reset flags (-r / --reset-portals / -R)
+    did_reset = do_reset_browsers or do_reset_portals
+    if did_reset:
+        browsers_target = reset_browsers if do_reset_browsers else []
+        portals_target = reset_portals if do_reset_portals else []
+        run_reset_actions(browsers_target, portals_target, dry_run=args.dry_run)
+        if not (candidates and (args.auto or args.all)):
+            vm_after = psutil.virtual_memory()
+            print_cleanup_results(vm_before, vm_after, args.target)
+            return
+
+    if not candidates and not (reset_browsers or reset_portals):
+        print(f"Current used RAM: {initial_used_gb:.2f} GB\n")
+        return
+
+    if initial_used_gb <= args.target and not args.all:
+        if did_reset:
+            vm_after = psutil.virtual_memory()
+            print_cleanup_results(vm_before, vm_after, args.target)
+            return
         print(f"{Colors.GREEN}[✓] RAM usage ({initial_used_gb:.2f} GB) is already below your target of {args.target:.2f} GB.{Colors.RESET}")
         print("No applications need to be stopped.")
         return
 
-    needed_to_free_gb = initial_used_gb - args.target
-
-    # Selection logic
+    needed_to_free_gb = max(0.0, initial_used_gb - args.target)
     selected_candidates = []
 
     if args.all:
@@ -730,28 +977,40 @@ def main():
                 break
     else:
         print(f"{Colors.BOLD}Actions:{Colors.RESET}")
-        print(f"  {Colors.GREEN}[1]{Colors.RESET} Auto-quit to reach target ({args.target:.2f} GB)")
-        print(f"  {Colors.YELLOW}[2]{Colors.RESET} Quit all detected candidates ({total_candidate_mb / 1024:.2f} GB)")
-        print(f"  {Colors.CYAN}[3]{Colors.RESET} Select specific apps to quit (by number)")
-        print(f"  {Colors.MAGENTA}[c]{Colors.RESET} Flush kernel caches via drop_caches")
+        if candidates:
+            print(f"  {Colors.GREEN}[1]{Colors.RESET} Auto-quit idle apps to reach target ({args.target:.2f} GB)")
+            print(f"  {Colors.YELLOW}[2]{Colors.RESET} Quit all detected idle candidates ({total_candidate_mb / 1024:.2f} GB)")
+            print(f"  {Colors.CYAN}[3]{Colors.RESET} Select specific apps to quit (by number)")
+        if reset_browsers or reset_portals:
+            print(f"  {Colors.MAGENTA}[r]{Colors.RESET} Reset bloated browser(s) (keeps open tabs) & bloated portals")
+        print(f"  {Colors.BLUE}[c]{Colors.RESET} Flush kernel caches via drop_caches")
         print(f"  {Colors.DIM}[q]{Colors.RESET} Cancel and exit")
 
+        default_choice = "1" if candidates else ("r" if (reset_browsers or reset_portals) else "q")
+        options_hint = "/".join(
+            (["1", "2", "3"] if candidates else [])
+            + (["r"] if (reset_browsers or reset_portals) else [])
+            + ["c", "q"]
+        )
         try:
-            choice = input(f"\n{Colors.BOLD}Enter choice [1/2/3/c/q] (default: 1): {Colors.RESET}").strip().lower()
+            choice = input(f"\n{Colors.BOLD}Enter choice [{options_hint}] (default: {default_choice}): {Colors.RESET}").strip().lower()
         except (KeyboardInterrupt, EOFError):
             print("\nAborted.")
             return
 
-        if choice in ["", "1"]:
+        if choice == "":
+            choice = default_choice
+
+        if choice == "1" and candidates:
             accumulated_gb = 0.0
             for c in candidates:
                 selected_candidates.append(c)
                 accumulated_gb += c.total_gb
                 if accumulated_gb >= needed_to_free_gb:
                     break
-        elif choice == "2":
+        elif choice == "2" and candidates:
             selected_candidates = candidates
-        elif choice == "3":
+        elif choice == "3" and candidates:
             try:
                 raw_nums = input("Enter comma-separated numbers to quit (e.g. 1, 2): ").strip()
                 indexes = [int(n.strip()) for n in raw_nums.split(",") if n.strip().isdigit()]
@@ -759,9 +1018,17 @@ def main():
             except Exception:
                 print(f"{Colors.RED}Invalid selection. Aborted.{Colors.RESET}")
                 return
+        elif choice == "r" and (reset_browsers or reset_portals):
+            run_reset_actions(reset_browsers, reset_portals, dry_run=args.dry_run)
+            vm_after = psutil.virtual_memory()
+            print_cleanup_results(vm_before, vm_after, args.target)
+            return
         elif choice == "c":
-            success, msg = drop_kernel_caches()
-            print(f"{Colors.GREEN if success else Colors.YELLOW}[*] {msg}{Colors.RESET}")
+            if args.dry_run:
+                print(f"{Colors.CYAN}[DRY-RUN] Would drop kernel caches.{Colors.RESET}")
+            else:
+                success, msg = drop_kernel_caches()
+                print(f"{Colors.GREEN if success else Colors.YELLOW}[*] {msg}{Colors.RESET}")
             return
         else:
             print("Cancelled. No changes made.")
@@ -789,32 +1056,8 @@ def main():
     if not args.dry_run:
         time.sleep(0.5)
 
-    # After-cleanup report
     vm_after = psutil.virtual_memory()
-    after_used_gb = vm_after.used / (1024**3)
-    freed_gb = max(0.0, initial_used_gb - after_used_gb)
-
-    print(f"\n{Colors.BOLD}{Colors.CYAN}{'=' * 68}{Colors.RESET}")
-    print(f"{Colors.BOLD}{Colors.CYAN}                      CLEANUP RESULTS                      {Colors.RESET}")
-    print(f"{Colors.BOLD}{Colors.CYAN}{'=' * 68}{Colors.RESET}")
-    print(f"  {Colors.BOLD}RAM Before :{Colors.RESET} {render_ram_bar(vm_before.used, vm_before.total)}")
-    print(f"  {Colors.BOLD}RAM After  :{Colors.RESET} {render_ram_bar(vm_after.used, vm_after.total)}")
-    print(f"  {Colors.BOLD}RAM Freed  :{Colors.RESET} {Colors.GREEN}{freed_gb:.2f} GB ({freed_gb * 1024:.0f} MB){Colors.RESET}")
-    print(f"{Colors.CYAN}{'-' * 68}{Colors.RESET}")
-
-    if after_used_gb <= args.target:
-        print(f"\n{Colors.BOLD}{Colors.GREEN}✓ SUCCESS: Memory usage successfully brought down to {after_used_gb:.2f} GB (below {args.target:.2f} GB target)!{Colors.RESET}\n")
-    else:
-        print(f"\n{Colors.BOLD}{Colors.YELLOW}ℹ Memory currently at {after_used_gb:.2f} GB.{Colors.RESET}")
-        print(f"  Target of {args.target:.2f} GB is {after_used_gb - args.target:.2f} GB away.")
-        
-        if needs_sudo_apps:
-            print(f"  {Colors.RED}* Note: {', '.join(needs_sudo_apps)} requires root.{Colors.RESET}")
-            print(f"  {Colors.YELLOW}  Run: sudo ~/.local/bin/ram-cleaner -y -c{Colors.RESET}")
-            print(f"  {Colors.DIM}  (Or install globally: sudo cp ~/.local/bin/ram-cleaner /usr/local/bin/){Colors.RESET}")
-
-        print(f"  {Colors.DIM}* Note: Antigravity IDE alone uses ~1.48 GB. While this IDE is open, the system baseline is ~3.0 GB.{Colors.RESET}")
-        print(f"  {Colors.DIM}* Once you close Antigravity IDE, your desktop RAM will drop straight to ~1.2 - 1.5 GB!{Colors.RESET}\n")
+    print_cleanup_results(vm_before, vm_after, args.target, needs_sudo_apps=needs_sudo_apps)
 
 if __name__ == "__main__":
     main()
