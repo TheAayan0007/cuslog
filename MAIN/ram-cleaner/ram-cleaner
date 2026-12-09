@@ -196,48 +196,54 @@ KNOWN_APP_DEFINITIONS = [
     }
 ]
 
-# Web browser definitions (included with --include-browsers or --aggressive)
+# Web browser definitions (included with --include-browsers, --aggressive, or --reset-browsers)
+def _matches_browser(name, cmd, keywords):
+    exe = cmd.split()[0] if cmd.split() else ""
+    if "crashpad" in name or "crashpad" in exe:
+        return False
+    return any(k in name or k in exe for k in keywords)
+
 BROWSER_DEFINITIONS = [
+    {
+        "id": "brave",
+        "name": "Brave Browser",
+        "match": lambda name, cmd: _matches_browser(name, cmd, ["brave"]),
+        "type": "browser"
+    },
     {
         "id": "chrome",
         "name": "Google Chrome",
-        "match": lambda name, cmd: any(k in name or k in cmd.split()[:1] for k in ["google-chrome", "chrome", "google-chrome-stable"]),
+        "match": lambda name, cmd: _matches_browser(name, cmd, ["google-chrome", "chrome", "google-chrome-stable"]),
         "type": "browser"
     },
     {
         "id": "chromium",
         "name": "Chromium Browser",
-        "match": lambda name, cmd: "chromium" in name or "chromium" in cmd.split()[:1],
+        "match": lambda name, cmd: _matches_browser(name, cmd, ["chromium"]),
         "type": "browser"
     },
     {
         "id": "firefox",
         "name": "Mozilla Firefox",
-        "match": lambda name, cmd: "firefox" in name or "firefox" in cmd.split()[:1],
-        "type": "browser"
-    },
-    {
-        "id": "brave",
-        "name": "Brave Browser",
-        "match": lambda name, cmd: "brave" in name or "brave" in cmd.split()[:1],
+        "match": lambda name, cmd: _matches_browser(name, cmd, ["firefox"]),
         "type": "browser"
     },
     {
         "id": "edge",
         "name": "Microsoft Edge",
-        "match": lambda name, cmd: "msedge" in name or "msedge" in cmd.split()[:1],
+        "match": lambda name, cmd: _matches_browser(name, cmd, ["msedge"]),
         "type": "browser"
     },
     {
         "id": "opera",
         "name": "Opera Browser",
-        "match": lambda name, cmd: "opera" in name or "opera" in cmd.split()[:1],
+        "match": lambda name, cmd: _matches_browser(name, cmd, ["opera"]),
         "type": "browser"
     },
     {
         "id": "vivaldi",
         "name": "Vivaldi Browser",
-        "match": lambda name, cmd: "vivaldi" in name or "vivaldi" in cmd.split()[:1],
+        "match": lambda name, cmd: _matches_browser(name, cmd, ["vivaldi"]),
         "type": "browser"
     }
 ]
@@ -260,14 +266,14 @@ PORTAL_BLOAT_THRESHOLD_MB = 100.0
 PORTAL_DEFINITIONS = [
     {
         "id": "xdg-desktop-portal-kde",
-        "name": "KDE Desktop Portal (xdg-desktop-portal-kde)",
+        "name": "KDE Desktop Portal (portal-kde)",
         "match": lambda name, cmd: "xdg-desktop-portal-kde" in name or "xdg-desktop-portal-kde" in cmd,
         "systemd_unit": "plasma-xdg-desktop-portal-kde.service",
         "type": "portal",
     },
     {
         "id": "xdg-desktop-portal-gtk",
-        "name": "GTK Desktop Portal (xdg-desktop-portal-gtk)",
+        "name": "GTK Desktop Portal (portal-gtk)",
         "match": lambda name, cmd: "xdg-desktop-portal-gtk" in name or "xdg-desktop-portal-gtk" in cmd,
         "systemd_unit": "xdg-desktop-portal-gtk.service",
         "type": "portal",
@@ -490,7 +496,7 @@ def scan_resettable_targets(proc_data=None, ancestors=None):
                 portals[key].add_process(pid, mem, cpu, cmdline=cmd_list)
                 break
 
-    browser_list = [b for b in browsers.values() if b.total_rss > 0]
+    browser_list = [b for b in browsers.values() if b.total_rss > 0 and b.main_pids]
     portal_list = [p for p in portals.values() if p.total_mb >= PORTAL_BLOAT_THRESHOLD_MB]
 
     browser_list.sort(key=lambda x: x.total_rss, reverse=True)
