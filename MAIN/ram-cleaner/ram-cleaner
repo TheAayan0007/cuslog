@@ -242,6 +242,45 @@ BROWSER_DEFINITIONS = [
     }
 ]
 
+# Preferred launcher commands so relaunched browsers inherit wrapper env vars
+BROWSER_LAUNCHER_MAP = {
+    "brave": "brave-browser",
+    "chrome": "google-chrome",
+    "chromium": "chromium",
+    "firefox": "firefox",
+    "edge": "microsoft-edge",
+    "opera": "opera",
+    "vivaldi": "vivaldi",
+}
+
+CHROMIUM_BROWSER_IDS = {"brave", "chrome", "chromium", "edge", "opera", "vivaldi"}
+
+# Bloated desktop portal daemons safe to restart via systemd --user
+PORTAL_BLOAT_THRESHOLD_MB = 100.0
+PORTAL_DEFINITIONS = [
+    {
+        "id": "xdg-desktop-portal-kde",
+        "name": "KDE Desktop Portal (xdg-desktop-portal-kde)",
+        "match": lambda name, cmd: "xdg-desktop-portal-kde" in name or "xdg-desktop-portal-kde" in cmd,
+        "systemd_unit": "plasma-xdg-desktop-portal-kde.service",
+        "type": "portal",
+    },
+    {
+        "id": "xdg-desktop-portal-gtk",
+        "name": "GTK Desktop Portal (xdg-desktop-portal-gtk)",
+        "match": lambda name, cmd: "xdg-desktop-portal-gtk" in name or "xdg-desktop-portal-gtk" in cmd,
+        "systemd_unit": "xdg-desktop-portal-gtk.service",
+        "type": "portal",
+    },
+    {
+        "id": "xdg-desktop-portal",
+        "name": "XDG Desktop Portal",
+        "match": lambda name, cmd: name == "xdg-desktop-portal",
+        "systemd_unit": "xdg-desktop-portal.service",
+        "type": "portal",
+    },
+]
+
 class MemoryCandidate:
     def __init__(self, key, display_name, group_type, systemd_unit=None, requires_root=False):
         self.key = key
@@ -250,13 +289,20 @@ class MemoryCandidate:
         self.systemd_unit = systemd_unit
         self.requires_root = requires_root
         self.pids = []
+        self.main_pids = []
+        self.launch_cmds = []
         self.total_rss = 0
         self.total_cpu = 0.0
 
-    def add_process(self, pid, rss, cpu):
+    def add_process(self, pid, rss, cpu, cmdline=None):
         self.pids.append(pid)
         self.total_rss += rss
         self.total_cpu += cpu
+        if self.group_type == "browser" and cmdline:
+            has_type_flag = any(arg.startswith("--type=") for arg in cmdline[1:])
+            if not has_type_flag:
+                self.main_pids.append(pid)
+                self.launch_cmds.append(cmdline)
 
     @property
     def total_mb(self):
@@ -265,6 +311,40 @@ class MemoryCandidate:
     @property
     def total_gb(self):
         return self.total_rss / (1024 * 1024 * 1024)
+
+def get_process_memory_bytes(proc):
+    """Returns PSS bytes from /proc/<pid>/smaps_rollup when readable, else RSS."""
+    try:
+        with open(f"/proc/{proc.pid}/smaps_rollup", "r") as f:
+            for line in f:
+                if line.startswith("Pss:"):
+                    return int(line.split()[1]) * 1024
+    except (OSError, ValueError):
+        pass
+    mem_info = proc.info.get("memory_info")
+    return mem_info.rss if mem_info else 0
+
+def _collect_process_snapshot():
+    """Samples CPU and PSS/RSS memory once across all running processes."""
+    raw_procs = []
+    for p in psutil.process_iter(['pid', 'name', 'cmdline', 'memory_info', 'terminal', 'status']):
+        try:
+            p.cpu_percent(interval=None)
+            raw_procs.append(p)
+        except (psutil.NoSuchProcess, psutil.AccessDenied):
+            pass
+
+    time.sleep(0.15)
+
+    proc_data = []
+    for p in raw_procs:
+        try:
+            cpu = p.cpu_percent(interval=None)
+            mem = get_process_memory_bytes(p)
+            proc_data.append((p.info, mem, cpu))
+        except (psutil.NoSuchProcess, psutil.AccessDenied):
+            pass
+    return proc_data
 
 def get_ancestor_pids():
     """Gathers all ancestor PIDs up to PID 1 to ensure caller and shell are never killed."""
@@ -299,29 +379,12 @@ def is_protected_process(p_info, ancestors):
 
     return False
 
-def scan_candidates(include_browsers=False, aggressive=False):
+def scan_candidates(include_browsers=False, aggressive=False, proc_data=None, ancestors=None):
     """Scans running processes and classifies candidate apps and idle scripts."""
-    ancestors = get_ancestor_pids()
-    
-    # 1. Sample CPU across all processes
-    raw_procs = []
-    for p in psutil.process_iter(['pid', 'name', 'cmdline', 'memory_info', 'terminal', 'status']):
-        try:
-            p.cpu_percent(interval=None)
-            raw_procs.append(p)
-        except (psutil.NoSuchProcess, psutil.AccessDenied):
-            pass
-
-    time.sleep(0.15)
-
-    proc_data = []
-    for p in raw_procs:
-        try:
-            cpu = p.cpu_percent(interval=None)
-            mem = p.info['memory_info'].rss if p.info.get('memory_info') else 0
-            proc_data.append((p.info, mem, cpu))
-        except (psutil.NoSuchProcess, psutil.AccessDenied):
-            pass
+    if ancestors is None:
+        ancestors = get_ancestor_pids()
+    if proc_data is None:
+        proc_data = _collect_process_snapshot()
 
     candidates = {}
     active_definitions = list(KNOWN_APP_DEFINITIONS)
@@ -347,7 +410,7 @@ def scan_candidates(include_browsers=False, aggressive=False):
                         systemd_unit=app.get("systemd_unit"),
                         requires_root=app.get("requires_root", False)
                     )
-                candidates[key].add_process(pid, rss, cpu)
+                candidates[key].add_process(pid, rss, cpu, cmdline=cmd_list)
                 matched_known = True
                 break
 
@@ -372,19 +435,67 @@ def scan_candidates(include_browsers=False, aggressive=False):
                     script_label = os.path.basename(cmd_list[1])
                 key = f"script_{pid}"
                 cand = MemoryCandidate(key, f"Idle Script: {name} ({script_label})", "script")
-                cand.add_process(pid, rss, cpu)
+                cand.add_process(pid, rss, cpu, cmdline=cmd_list)
                 candidates[key] = cand
 
         # Step D: Detect zombie / defunct processes
         if p_info.get("status") == psutil.STATUS_ZOMBIE:
             key = f"zombie_{pid}"
             cand = MemoryCandidate(key, f"Defunct/Zombie Process (PID {pid})", "zombie")
-            cand.add_process(pid, rss, cpu)
+            cand.add_process(pid, rss, cpu, cmdline=cmd_list)
             candidates[key] = cand
 
     candidate_list = [c for c in candidates.values() if c.total_rss > 0]
     candidate_list.sort(key=lambda x: x.total_rss, reverse=True)
     return candidate_list
+
+def scan_resettable_targets(proc_data=None, ancestors=None):
+    """Scans running browsers and bloated desktop portals eligible for safe reset."""
+    if ancestors is None:
+        ancestors = get_ancestor_pids()
+    if proc_data is None:
+        proc_data = _collect_process_snapshot()
+
+    browsers = {}
+    portals = {}
+
+    for p_info, mem, cpu in proc_data:
+        pid = p_info["pid"]
+        if pid in ancestors:
+            continue
+        name = (p_info.get("name") or "").lower()
+        cmd_list = p_info.get("cmdline") or []
+        cmd_str = " ".join(cmd_list).lower()
+
+        matched = False
+        for app in BROWSER_DEFINITIONS:
+            if app["match"](name, cmd_str):
+                key = app["id"]
+                if key not in browsers:
+                    browsers[key] = MemoryCandidate(key, app["name"], "browser")
+                browsers[key].add_process(pid, mem, cpu, cmdline=cmd_list)
+                matched = True
+                break
+        if matched:
+            continue
+
+        for portal in PORTAL_DEFINITIONS:
+            if portal["match"](name, cmd_str):
+                key = portal["id"]
+                if key not in portals:
+                    portals[key] = MemoryCandidate(
+                        key, portal["name"], "portal",
+                        systemd_unit=portal.get("systemd_unit")
+                    )
+                portals[key].add_process(pid, mem, cpu, cmdline=cmd_list)
+                break
+
+    browser_list = [b for b in browsers.values() if b.total_rss > 0]
+    portal_list = [p for p in portals.values() if p.total_mb >= PORTAL_BLOAT_THRESHOLD_MB]
+
+    browser_list.sort(key=lambda x: x.total_rss, reverse=True)
+    portal_list.sort(key=lambda x: x.total_rss, reverse=True)
+    return browser_list, portal_list
 
 def drop_kernel_caches():
     """Flushes Linux pagecache, dentries, and inodes via /proc/sys/vm/drop_caches."""
