@@ -30,6 +30,7 @@ You will be prompted:
 - `[1]` Auto-quit enough apps to reach your 1.80 GB target
 - `[2]` Quit all detected idle applications & scripts
 - `[3]` Select specific applications to close by number
+- `[r]` Reset bloated browser(s) cleanly (keeps open tabs) & bloated desktop portals
 - `[c]` Flush kernel pagecache & buffers (`drop_caches`)
 - `[q]` Cancel / Exit
 
@@ -91,4 +92,7 @@ sudo ram-cleaner -y -c
 | `--status` | `-s` | Print current memory stats and candidate list |
 | `--drop-cache` | `-c` | Flush Linux pagecache, inodes, and dentries |
 | `--include-browsers` | `-b` | Include idle web browsers (Chrome, Firefox, Brave) |
+| `--reset-browsers` | `-r` | Gracefully restart running browsers with session restore (keeps open tabs) |
+| `--reset-portals` | | Restart bloated desktop portals (e.g., `xdg-desktop-portal-kde` > 100 MB) |
+| `--reset` | `-R` | Full non-destructive reset: reset browsers (keep tabs) + bloated portals + drop cache |
 | `--aggressive` | | Include browsers and all background runtime workers |
